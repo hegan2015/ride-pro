@@ -192,6 +192,7 @@ def main():
     ok(RIDE, "POST", f"/api/orders/{oid}/complete?driverId={d}")
     bp, bd = snap(p), snap(d)
     plat0 = ride_balance("SYS_PLATFORM")
+    channel0 = ride_balance("SYS_FEE")
     ok(RIDE, "POST", f"/api/orders/{oid}/pay")
     amount = ok(RIDE, "GET", f"/api/orders/{oid}")["actualFee"]
     dr, dp = converge(p, bp, -amount)
@@ -205,8 +206,10 @@ def main():
     pp_fee = ok(PAY, "GET", f"/api/payments/{pp_order['paymentId']}")["fee"] if pp_order and pp_order["paymentId"] else 0
     plat_ride = ride_balance("SYS_PLATFORM") - plat0
     plat_pp = ok(PAY, "GET", f"/api/accounting/accounts/{merch_acc}/balance") - merch0
-    check("平台抽成双账本一致（pp 侧扣手续费入 SYS_FEE）", plat_ride == plat_pp + pp_fee and plat_ride > 0,
-          f"ride平台Δ={plat_ride} pp商户Δ={plat_pp} ppFee={pp_fee}")
+    channel_ride = ride_balance("SYS_FEE") - channel0
+    check("平台抽成双账本一致（平台净服务费=pp商户，通道费镜像 SYS_FEE）",
+          plat_ride == plat_pp and plat_ride > 0 and channel_ride == pp_fee,
+          f"ride平台净Δ={plat_ride} pp商户Δ={plat_pp} ride通道费Δ={channel_ride} ppFee={pp_fee}")
 
     print("[C] 部分退款镜像：退一半，司机追回+平台兜底，双账本收敛")
     bp, bd = snap(p), snap(d)

@@ -9,8 +9,12 @@ public class PaymentProperties {
 
     /** 平台服务费基点（万分比）。 */
     private int feeBps = 2000;
+    /** payment-pro 支付通道费基点（万分比，须与 pp 商户费率一致，默认 60=0.6%）。平台承担，从毛服务费中扣除。 */
+    private int ppFeeBps = 60;
     /** 平台收入归集账户。 */
     private String platformUserId = "SYS_PLATFORM";
+    /** 通道费归集账户（对标 pp SYS_FEE，镜像 pp 支付手续费收入；非用户钱包，允许透支）。 */
+    private String channelFeeUserId = "SYS_FEE";
     /** outbox 投递轮询间隔。 */
     private long outboxIntervalMs = 1000;
     /** outbox 重试耗尽阈值，超过置 DEAD 待人工重放。 */

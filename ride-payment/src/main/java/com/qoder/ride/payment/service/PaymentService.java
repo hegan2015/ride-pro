@@ -265,16 +265,23 @@ public class PaymentService {
         }
 
         long fee = MoneyUtil.fee(amount, properties.getFeeBps());
+        // pp 通道费（平台承担）：从毛服务费中扣除，平台净服务费对齐 pp 商户实收（pp net=amount−通道费）。
+        // 司机按业务计价（gross−毛服务费）不变；通道费单独记 CHANNEL_FEE 腿镜像 pp SYS_FEE，保本地守恒。
+        long ppFee = MoneyUtil.fee(amount, properties.getPpFeeBps());
         long driverIncome = amount - fee;
+        long platformNetFee = fee - ppFee;
         String platform = properties.getPlatformUserId();
         // 银行卡出资走外部清算户：payment-pro 的 CARD 单不扣 BALANCE 户（钱来自 SYS_CASH），
         // 本地若仍扣乘客钱包就会与对端永久不平。清算户不是用户钱包，允许透支。
         boolean card = "CARD".equalsIgnoreCase(request.getMethod());
         String fundingUser = card ? CARD_CLEARING_USER : request.getPassengerId();
-        List<Leg> legs = List.of(
-                new Leg(fundingUser, request.getOrderId(), "PAY_DEBIT", -amount),
-                new Leg(request.getDriverId(), request.getOrderId(), "PAY_CREDIT", driverIncome),
-                new Leg(platform, request.getOrderId(), "PLATFORM_FEE", fee));
+        List<Leg> legs = new ArrayList<>();
+        legs.add(new Leg(fundingUser, request.getOrderId(), "PAY_DEBIT", -amount));
+        legs.add(new Leg(request.getDriverId(), request.getOrderId(), "PAY_CREDIT", driverIncome));
+        legs.add(new Leg(platform, request.getOrderId(), "PLATFORM_FEE", platformNetFee));
+        if (ppFee > 0) {
+            legs.add(new Leg(properties.getChannelFeeUserId(), request.getOrderId(), "CHANNEL_FEE", ppFee));
+        }
         try {
             PayResultDTO result = JsonUtil.fromJson(run("PAY", requestId, request.getPassengerId(), request.getOrderId(), legs),
                     PayResultDTO.class);
