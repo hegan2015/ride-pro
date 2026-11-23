@@ -121,6 +121,21 @@ public class PaymentProClient {
                 "amount", amount, "bizNo", bizNo, "subject", subject));
     }
 
+    /** D5 分账（P-3 编排，含商户归属守卫）：receiversJson=[{accountId,amount|ratioBps}] JSON 字符串（canonical 签名一致）。 */
+    public JsonNode tradeShare(String paymentId, String requestId, String receiversJson) {
+        return call("trade.share", Map.of("paymentId", paymentId, "requestId", requestId, "receivers", receiversJson));
+    }
+
+    /** D5 分账查询（轮询 PENDING→SHARED 终态）。 */
+    public JsonNode tradeShareQuery(String shareId) {
+        return call("trade.share.query", Map.of("shareId", shareId));
+    }
+
+    /** D5 分账直驱（幂等，outbox 兜底外的同步驱动）。 */
+    public JsonNode tradeShareExecute(String shareId) {
+        return call("trade.share.execute", Map.of("shareId", shareId));
+    }
+
     /** 提现资金单（交易单+支付单，SYS_FUND 无手续费），返回支付单 ID 作回执。 */
     public String withdraw(String accountId, long amount, String bizNo) {
         return call("fund.withdraw", Map.of("accountId", accountId, "amount", amount, "bizNo", bizNo))

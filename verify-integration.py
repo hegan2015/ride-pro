@@ -271,6 +271,11 @@ def main():
         run_cmd.insert(1, "--docker")
     subprocess.run(run_cmd, cwd=PAY_ROOT, check=True, capture_output=True)
     poll(lambda: req(PAY, "GET", "/api/health")[0], lambda st: st == 200, timeout=180, interval=2)
+    # local 模式 pp 重启清空内存会话（docker Redis 会话存活），重登刷新 PAY_TOKEN 供后续 converge/对账取数
+    st, login = req(PAY, "POST", "/api/auth/login",
+                    {"username": os.environ.get("PP_CONSOLE_USER", "admin"), "password": pay_password()})
+    assert st == 200 and login.get("token"), f"payment-pro 重启后重登失败: {login}"
+    PAY_TOKEN = login["token"]
     dr, dp = converge(p, base, 5000, timeout=120)
     check("恢复后续传确认双账本增量一致", dr == dp == 5000, f"rideΔ={dr} ppΔ={dp}")
     led = ok(RIDE, "GET", f"/api/admin/ledger?userId={p}&size=50", headers=ADMIN)["items"]

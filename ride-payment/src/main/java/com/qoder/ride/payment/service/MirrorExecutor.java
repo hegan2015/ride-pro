@@ -84,7 +84,7 @@ public class MirrorExecutor {
         String passengerAccount = integration.ensureAccount(debit.getUserId());
         String driverAccount = integration.ensureAccount(driverCredit.getUserId());
         // 商户余额基线必须在 trade.pay 入账之前落映射，否则快照会把本笔金额重复计入
-        String merchantAccount = integration.ensureAccount(properties.getPlatformUserId());
+        integration.ensureAccount(properties.getPlatformUserId());
 
         String ppOrderId = row.getPpOrderId();
         if (ppOrderId == null) {
@@ -102,8 +102,7 @@ public class MirrorExecutor {
             requireSettled(client.tradeQuery(ppOrderId).path("payment"), row.getRefKey());
         }
         if (driverCredit.getAmount() > 0) {
-            client.transfer(merchantAccount, driverAccount, driverCredit.getAmount(),
-                    "PAY-DRV-" + row.getRefKey(), "司机分成");
+            shareDriver(ppPaymentId, driverAccount, driverCredit.getAmount(), row.getRefKey());
         }
         return ppPaymentId;
     }
@@ -120,7 +119,7 @@ public class MirrorExecutor {
         String passengerAccount = cashier.getPpAccountId();
         String driverAccount = integration.ensureAccount(driverCredit.getUserId());
         // 商户余额基线必须在受理入账之前落映射，否则快照会把本笔金额重复计入
-        String merchantAccount = integration.ensureAccount(properties.getPlatformUserId());
+        integration.ensureAccount(properties.getPlatformUserId());
         String ppOrderId = cashier.getPpOrderId();
         String callbackUrl = client.getCallbackBaseUrl() + "/api/callbacks/payment-pro";
 
@@ -152,8 +151,7 @@ public class MirrorExecutor {
             mirrorMapper.updatePp(row.getBizNo(), ppOrderId, ppPaymentId);
         }
         if (driverCredit.getAmount() > 0) {
-            client.transfer(merchantAccount, driverAccount, driverCredit.getAmount(),
-                    "PAY-DRV-" + row.getRefKey(), "司机分成");
+            shareDriver(ppPaymentId, driverAccount, driverCredit.getAmount(), row.getRefKey());
         }
         return ppPaymentId;
     }
@@ -161,6 +159,38 @@ public class MirrorExecutor {
     private String codeType(String code) {
         CashierCodeDO local = code == null ? null : cashierCodeMapper.selectByCode(code);
         return local == null ? null : local.getType();
+    }
+
+    /**
+     * D5 司机分成迁移：从 raw account.transfer 改走 pp trade.share（P-3 分账编排，含守恒护栏 + share_order 留痕）。
+     * requestId 沿用 PAY-DRV-{refKey}（幂等不变）；receivers 经 HMAC 须 JSON 字符串。
+     *
+     * <p><b>同步终态守卫（双账本一致）</b>：trade.share 受理建单后经 outbox 异步划转，此处直驱 + 轮询 SHARED，
+     * 确保 pp 分账完成后再返回执照亮本地确认，杜绝「本地已确认、pp 分账在途」的永久不平窗口（与 requireSettled 同范式）。
+     * 退款司机追回仍走 transfer（部分追回 clawback，非整单分账回退，pp shareBack 是整单反向不适用）。
+     */
+    private void shareDriver(String ppPaymentId, String driverAccount, long amount, String refKey) {
+        String receivers = "[{\"accountId\":\"" + driverAccount + "\",\"amount\":" + amount + "}]";
+        JsonNode share = client.tradeShare(ppPaymentId, "PAY-DRV-" + refKey, receivers);
+        String shareId = share.path("id").asText();
+        client.tradeShareExecute(shareId);
+        long deadline = System.currentTimeMillis() + 15_000L;
+        while (System.currentTimeMillis() < deadline) {
+            String status = client.tradeShareQuery(shareId).path("status").asText();
+            if ("SHARED".equals(status)) {
+                return;
+            }
+            if ("BACKING".equals(status) || "BACKED".equals(status)) {
+                throw new IllegalStateException("司机分成异常回退 shareId=" + shareId + " refKey=" + refKey);
+            }
+            try {
+                Thread.sleep(300L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        throw new IllegalStateException("司机分成未收敛 SHARED（待恢复续传）shareId=" + shareId + " refKey=" + refKey);
     }
 
     /**
