@@ -1,6 +1,7 @@
 package com.qoder.ride.gateway.health;
 
 import com.qoder.ride.facade.HealthFacade;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.beans.factory.annotation.Value;
@@ -18,6 +19,9 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /** 健康聚合：注册中心 HTTP 探针 + 各域 Dubbo ping，供网关与启停脚本就绪检测。 */
 @Slf4j
@@ -55,13 +59,13 @@ public class HealthService {
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofMillis(800)).build();
 
-    private final java.util.concurrent.ExecutorService pingPool = java.util.concurrent.Executors.newFixedThreadPool(10, r -> {
+    private final ExecutorService pingPool = Executors.newFixedThreadPool(10, r -> {
         Thread t = new Thread(r, "ride-gateway-health");
         t.setDaemon(true);
         return t;
     });
 
-    @jakarta.annotation.PreDestroy
+    @PreDestroy
     public void shutdownPingPool() {
         pingPool.shutdownNow();
     }
@@ -73,9 +77,9 @@ public class HealthService {
             return cached;
         }
         // 9 域 ping + 注册中心探针并行执行：最坏耗时由 9×1.5s 串行降为约 1×1.5s
-        java.util.concurrent.CompletableFuture<Boolean> registryFuture =
-                java.util.concurrent.CompletableFuture.supplyAsync(this::registryUp, pingPool);
-        List<java.util.concurrent.CompletableFuture<Map<String, Object>>> rows = new ArrayList<>();
+        CompletableFuture<Boolean> registryFuture =
+                CompletableFuture.supplyAsync(this::registryUp, pingPool);
+        List<CompletableFuture<Map<String, Object>>> rows = new ArrayList<>();
         rows.add(pingAsync("ride-passenger", 20901, passengerHealth));
         rows.add(pingAsync("ride-driver", 20902, driverHealth));
         rows.add(pingAsync("ride-location", 20903, locationHealth));
@@ -86,7 +90,7 @@ public class HealthService {
         rows.add(pingAsync("ride-push", 20908, pushHealth));
         rows.add(pingAsync("ride-support", 20910, supportHealth));
         List<Map<String, Object>> services = new ArrayList<>(rows.size());
-        for (java.util.concurrent.CompletableFuture<Map<String, Object>> future : rows) {
+        for (CompletableFuture<Map<String, Object>> future : rows) {
             services.add(future.join());
         }
         boolean registryOk = Boolean.TRUE.equals(registryFuture.join());
@@ -102,9 +106,9 @@ public class HealthService {
         return result;
     }
 
-    private java.util.concurrent.CompletableFuture<Map<String, Object>> pingAsync(
+    private CompletableFuture<Map<String, Object>> pingAsync(
             String service, int port, HealthFacade facade) {
-        return java.util.concurrent.CompletableFuture.supplyAsync(() -> row(service, port, ping(facade)), pingPool);
+        return CompletableFuture.supplyAsync(() -> row(service, port, ping(facade)), pingPool);
     }
 
     private Map<String, Object> row(String service, int port, boolean ok) {

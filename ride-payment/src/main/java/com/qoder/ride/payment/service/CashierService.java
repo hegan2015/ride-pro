@@ -19,9 +19,12 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
  * 收银台对接服务（payment-pro cashier.* 9 方法 → ride 乘客端）。
@@ -418,7 +421,7 @@ public class CashierService {
             int end = tail.indexOf('&');
             String extracted = end >= 0 ? tail.substring(0, end) : tail;
             try {
-                extracted = java.net.URLDecoder.decode(extracted, java.nio.charset.StandardCharsets.UTF_8);
+                extracted = URLDecoder.decode(extracted, StandardCharsets.UTF_8);
             } catch (IllegalArgumentException ignore) {
                 // 非法转义序列：按原样使用，交由 pp 判定
             }
@@ -436,7 +439,7 @@ public class CashierService {
     }
 
     /** pp 明确拒绝 → 透传其错误码与文案（A0403/A0409/A0404…），前端据此给明确原因与重试引导。 */
-    private <T> T guard(java.util.function.Supplier<T> action) {
+    private <T> T guard(Supplier<T> action) {
         try {
             return action.get();
         } catch (PaymentProRejectedException e) {

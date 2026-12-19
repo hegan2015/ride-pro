@@ -25,6 +25,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -67,7 +68,7 @@ public class SupportController {
     /** 公开领券中心：仅 ACTIVE 模板（乘客端无需管理令牌）。 */
     @GetMapping("/templates")
     public ResponseEntity<Object> templates() {
-        com.qoder.ride.common.result.Result<java.util.List<com.qoder.ride.facade.support.CouponTemplateDTO>> r = supportFacade.listTemplates();
+        com.qoder.ride.common.result.Result<List<com.qoder.ride.facade.support.CouponTemplateDTO>> r = supportFacade.listTemplates();
         if (!r.isSuccess()) return GatewaySupport.of(r);
         return ResponseEntity.ok(r.getData().stream().filter(t -> "ACTIVE".equals(t.getStatus())).toList());
     }

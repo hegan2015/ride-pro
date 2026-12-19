@@ -12,6 +12,8 @@ import com.qoder.ride.payment.dataobject.PaymentProAccountDO;
 import com.qoder.ride.payment.mapper.LedgerMapper;
 import com.qoder.ride.payment.mapper.MirrorOutboxMapper;
 import com.qoder.ride.payment.mapper.PaymentProAccountMapper;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -24,6 +26,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 资金监控：定时账面守恒核对（wallet 余额 vs ledger 回放）与 outbox 健康检查，
@@ -43,23 +49,23 @@ public class PaymentMonitor {
     private final LedgerMapper ledgerMapper;
 
     /** 通道费进程内缓存（支付单终态后 fee 不变）。后台单线程预取（每轮≤20 条、间隔 60ms），监控主线程只读缓存不再 sleep/远程调用。 */
-    private final Map<String, Long> feeCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, Long> feeCache = new ConcurrentHashMap<>();
     private static final int FEE_FETCH_PER_CYCLE = 20;
     private static final long FEE_FETCH_GAP_MS = 60L;
 
-    private final java.util.concurrent.ScheduledExecutorService feePrefetcher =
-            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+    private final ScheduledExecutorService feePrefetcher =
+            Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread t = new Thread(r, "ride-payment-fee-prefetch");
                 t.setDaemon(true);
                 return t;
             });
 
-    @jakarta.annotation.PostConstruct
+    @PostConstruct
     public void startFeePrefetch() {
-        feePrefetcher.scheduleWithFixedDelay(this::prefetchFees, 3000L, 1000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        feePrefetcher.scheduleWithFixedDelay(this::prefetchFees, 3000L, 1000L, TimeUnit.MILLISECONDS);
     }
 
-    @jakarta.annotation.PreDestroy
+    @PreDestroy
     public void shutdownFeePrefetcher() {
         feePrefetcher.shutdownNow();
     }

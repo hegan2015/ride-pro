@@ -11,6 +11,7 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** API 限流：按来源 IP 固定窗口计数（演示级单机限流，生产应接分布式限流）。 */
 @Component
@@ -20,8 +21,8 @@ public class RateLimitFilter extends OncePerRequestFilter {
     private int limitPerSecond;
 
     private final Map<String, long[]> windows = new ConcurrentHashMap<>();
-    private final java.util.concurrent.atomic.AtomicLong lastCleanupSecond =
-            new java.util.concurrent.atomic.AtomicLong();
+    private final AtomicLong lastCleanupSecond =
+            new AtomicLong();
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {

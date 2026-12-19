@@ -15,6 +15,7 @@ import com.qoder.ride.facade.payment.PaymentFacade;
 import com.qoder.ride.facade.payment.TopupRequest;
 import com.qoder.ride.facade.push.PushFacade;
 import com.qoder.ride.gateway.web.GatewaySupport;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.http.ResponseEntity;
@@ -37,6 +38,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /** 管理端：仪表盘/资金流水/订单处置/钱包核对/系统日志/一致性监控 + 演示数据播种（只增不删）。 */
 @Slf4j
@@ -63,29 +69,29 @@ public class AdminController {
     private LocationFacade locationFacade;
 
     /** 管理端聚合并行池：overview 的 5 个 RPC 并行执行，不再串行叠加。 */
-    private final java.util.concurrent.ExecutorService overviewPool = java.util.concurrent.Executors.newFixedThreadPool(6, r -> {
+    private final ExecutorService overviewPool = Executors.newFixedThreadPool(6, r -> {
         Thread t = new Thread(r, "ride-gateway-overview");
         t.setDaemon(true);
         return t;
     });
 
-    @jakarta.annotation.PreDestroy
+    @PreDestroy
     public void shutdownOverviewPool() {
         overviewPool.shutdownNow();
     }
 
     @GetMapping("/overview")
     public ResponseEntity<Object> overview() {
-        java.util.concurrent.CompletableFuture<com.qoder.ride.facade.order.OrderStatsDTO> ordersF =
-                java.util.concurrent.CompletableFuture.supplyAsync(() -> orderFacade.stats().orThrow(), overviewPool);
-        java.util.concurrent.CompletableFuture<List<com.qoder.ride.facade.payment.PaymentStatsDTO>> paymentF =
-                java.util.concurrent.CompletableFuture.supplyAsync(() -> paymentFacade.stats().orThrow(), overviewPool);
-        java.util.concurrent.CompletableFuture<com.qoder.ride.facade.payment.OutboxStatsDTO> outboxF =
-                java.util.concurrent.CompletableFuture.supplyAsync(() -> paymentFacade.outboxStats().orThrow(), overviewPool);
-        java.util.concurrent.CompletableFuture<Integer> onlineF =
-                java.util.concurrent.CompletableFuture.supplyAsync(() -> pushFacade.onlineCount().orThrow(), overviewPool);
-        java.util.concurrent.CompletableFuture<List<com.qoder.ride.facade.payment.WalletAuditDTO>> auditF =
-                java.util.concurrent.CompletableFuture.supplyAsync(() -> paymentFacade.audit().orThrow(), overviewPool);
+        CompletableFuture<com.qoder.ride.facade.order.OrderStatsDTO> ordersF =
+                CompletableFuture.supplyAsync(() -> orderFacade.stats().orThrow(), overviewPool);
+        CompletableFuture<List<com.qoder.ride.facade.payment.PaymentStatsDTO>> paymentF =
+                CompletableFuture.supplyAsync(() -> paymentFacade.stats().orThrow(), overviewPool);
+        CompletableFuture<com.qoder.ride.facade.payment.OutboxStatsDTO> outboxF =
+                CompletableFuture.supplyAsync(() -> paymentFacade.outboxStats().orThrow(), overviewPool);
+        CompletableFuture<Integer> onlineF =
+                CompletableFuture.supplyAsync(() -> pushFacade.onlineCount().orThrow(), overviewPool);
+        CompletableFuture<List<com.qoder.ride.facade.payment.WalletAuditDTO>> auditF =
+                CompletableFuture.supplyAsync(() -> paymentFacade.audit().orThrow(), overviewPool);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("orders", joinFuture(ordersF));
         data.put("payment", joinFuture(paymentF));
@@ -96,15 +102,15 @@ public class AdminController {
         return ResponseEntity.ok(data);
     }
 
-    private static <T> T joinFuture(java.util.concurrent.CompletableFuture<T> future) {
+    private static <T> T joinFuture(CompletableFuture<T> future) {
         try {
             return future.get();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new RuntimeException("管理端聚合被中断");
-        } catch (java.util.concurrent.ExecutionException e) {
+        } catch (ExecutionException e) {
             Throwable cause = e.getCause();
-            while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) {
+            while (cause instanceof CompletionException && cause.getCause() != null) {
                 cause = cause.getCause();
             }
             if (cause instanceof RuntimeException re) {

@@ -9,6 +9,8 @@ import com.qoder.ride.facade.pricing.PricingRulesDTO;
 import com.qoder.ride.pricing.config.PricingProperties;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.dubbo.config.annotation.DubboReference;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalTime;
@@ -28,11 +30,11 @@ public class PricingService {
 
     private final PricingProperties properties;
 
-    @org.apache.dubbo.config.annotation.DubboReference(check = false)
+    @DubboReference(check = false)
     private com.qoder.ride.facade.support.SupportFacade supportFacade;
 
     /** 运营配置进程内短 TTL 缓存：一次计价只拉一次 support，变更 5s 内生效（可配 0 关闭）。 */
-    @org.springframework.beans.factory.annotation.Value("${ride.pricing.config-cache-ms:5000}")
+    @Value("${ride.pricing.config-cache-ms:5000}")
     private long configCacheTtlMs = 5000;
     private volatile Map<String, String> cfgCache = Map.of();
     private volatile long cfgCacheAt;

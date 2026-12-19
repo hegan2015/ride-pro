@@ -31,6 +31,7 @@ import org.apache.ibatis.builder.xml.XMLMapperBuilder;
 import org.apache.ibatis.session.Configuration;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.apache.ibatis.session.SqlSessionFactoryBuilder;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.mybatis.spring.SqlSessionTemplate;
@@ -425,7 +426,7 @@ class PaymentConsistencyTest {
     void walletReadOnlyDoesNotCreate() {
         String ghost = uid("GHOST");
         assertEquals(0, service.wallet(ghost).getBalance());
-        org.junit.jupiter.api.Assertions.assertNull(walletMapper.selectByUserId(ghost));
+        Assertions.assertNull(walletMapper.selectByUserId(ghost));
     }
 
     @Test

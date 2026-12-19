@@ -28,11 +28,13 @@ import com.qoder.ride.payment.mapper.WalletMapper;
 import com.qoder.ride.payment.mapper.WithdrawOrderMapper;
 import org.apache.ibatis.datasource.unpooled.UnpooledDataSource;
 import org.apache.ibatis.io.Resources;
+import org.apache.ibatis.jdbc.ScriptRunner;
 import org.apache.ibatis.mapping.Environment;
 import org.apache.ibatis.builder.xml.XMLMapperBuilder;
 import org.apache.ibatis.session.Configuration;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.apache.ibatis.session.SqlSessionFactoryBuilder;
+import org.mockito.Mockito;
 import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -83,7 +85,7 @@ class PaymentSyncReceiptTest {
         String db = "sync_test_" + SEQ.incrementAndGet();
         UnpooledDataSource ds = new UnpooledDataSource("org.h2.Driver",
                 "jdbc:h2:mem:" + db + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1", "sa", "");
-        org.apache.ibatis.jdbc.ScriptRunner runner = new org.apache.ibatis.jdbc.ScriptRunner(ds.getConnection());
+        ScriptRunner runner = new ScriptRunner(ds.getConnection());
         runner.setLogWriter(null);
         runner.setStopOnError(true);
         runner.runScript(new InputStreamReader(Resources.getResourceAsStream("schema.sql"), StandardCharsets.UTF_8));
@@ -202,7 +204,7 @@ class PaymentSyncReceiptTest {
         assertEquals("FAILED", mirrorMapper.selectByBizNo("M-TOPUP-" + r.getBizNo()).getStatus());
         assertNull(idempotentMapper.selectByRequestId(r.getBizNo()));
 
-        org.mockito.Mockito.doReturn("E2").when(client).topup(anyString(), anyLong(), eq(r.getBizNo()));
+        Mockito.doReturn("E2").when(client).topup(anyString(), anyLong(), eq(r.getBizNo()));
         service.topup(r);
         assertEquals(5000L, walletMapper.selectByUserId(u).getBalance());
         assertTrue(legs(r.getBizNo()).stream().anyMatch(l -> "CONFIRMED".equals(l.getStatus())));
@@ -246,7 +248,7 @@ class PaymentSyncReceiptTest {
         assertTrue(legs("PAY-" + orderId).stream().allMatch(l -> "PENDING".equals(l.getStatus())));
         assertTrue(!service.isPaid(orderId));
 
-        org.mockito.Mockito.doReturn("O1").when(client).tradeCreate(anyString(), anyLong(), anyString());
+        Mockito.doReturn("O1").when(client).tradeCreate(anyString(), anyLong(), anyString());
         MirrorOutboxDO mirror = mirrorMapper.selectByBizNo("M-PAY-PAY-" + orderId);
         mirrorMapper.markRetry(mirror.getBizNo(), 0L, null);
         dispatcher.deliver();
@@ -268,7 +270,7 @@ class PaymentSyncReceiptTest {
         w.setAmount(9000L);
         w.setBizNo("WD-SYNC-" + u);
         service.withdraw(w);
-        org.mockito.Mockito.doThrow(new PaymentProRejectedException("HTTP 400 {\"error\":\"可用余额不足\"}"))
+        Mockito.doThrow(new PaymentProRejectedException("HTTP 400 {\"error\":\"可用余额不足\"}"))
                 .when(client).withdraw(anyString(), anyLong(), eq(w.getBizNo()));
 
         WithdrawOrderDO row = withdrawOrderMapper.selectByBizNo(w.getBizNo());
@@ -349,7 +351,7 @@ class PaymentSyncReceiptTest {
         assertTrue(!service.isPaid(orderId));
         assertEquals("NEW", mirrorMapper.selectByBizNo("M-PAY-" + refKey).getStatus());
 
-        org.mockito.Mockito.doReturn(JSON.createObjectNode().put("id", "P-PROC").put("status", "SUCCESS").put("fee", 0))
+        Mockito.doReturn(JSON.createObjectNode().put("id", "P-PROC").put("status", "SUCCESS").put("fee", 0))
                 .when(client).tradePay(anyString(), anyString(), eq(refKey), anyString());
         mirrorMapper.markRetry("M-PAY-" + refKey, 0L, null);
         dispatcher.deliver();

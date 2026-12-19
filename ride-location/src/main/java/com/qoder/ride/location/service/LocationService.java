@@ -14,9 +14,11 @@ import com.qoder.ride.location.dataobject.DriverLocationDO;
 import com.qoder.ride.location.dataobject.TrackPointDO;
 import com.qoder.ride.location.mapper.DriverLocationMapper;
 import com.qoder.ride.location.mapper.TrackMapper;
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
 import java.util.Comparator;
@@ -24,6 +26,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -40,30 +47,30 @@ public class LocationService {
     private PushFacade pushFacade;
 
     /** 轨迹 seq 进程内分配：首点从库回填，后续原子自增，免每点一次 MAX(seq) 查询；冲突时回源重试。 */
-    private final java.util.concurrent.ConcurrentHashMap<String, SeqState> seqMap = new java.util.concurrent.ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, SeqState> seqMap = new ConcurrentHashMap<>();
     private static final int SEQ_MAP_MAX = 5000;
     private static final long SEQ_IDLE_EVICT_MS = 3_600_000L;
 
     private static final class SeqState {
-        final java.util.concurrent.atomic.AtomicLong seq;
+        final AtomicLong seq;
         volatile long lastUsedAt;
 
         SeqState(long initial) {
-            this.seq = new java.util.concurrent.atomic.AtomicLong(initial);
+            this.seq = new AtomicLong(initial);
             this.lastUsedAt = System.currentTimeMillis();
         }
     }
 
     /** 实时位置转发异步化：上报不等待推送 RPC；队列满丢最旧（位置点时效性强）。 */
-    private final java.util.concurrent.ThreadPoolExecutor pushPool = new java.util.concurrent.ThreadPoolExecutor(
-            2, 8, 60L, java.util.concurrent.TimeUnit.SECONDS,
-            new java.util.concurrent.ArrayBlockingQueue<>(1000), r -> {
+    private final ThreadPoolExecutor pushPool = new ThreadPoolExecutor(
+            2, 8, 60L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(1000), r -> {
                 Thread t = new Thread(r, "ride-location-push");
                 t.setDaemon(true);
                 return t;
-            }, new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+            }, new ThreadPoolExecutor.DiscardOldestPolicy());
 
-    @jakarta.annotation.PreDestroy
+    @PreDestroy
     public void shutdownPushPool() {
         pushPool.shutdownNow();
     }
@@ -135,7 +142,7 @@ public class LocationService {
     private void insertTrack(TrackPointDO point) {
         try {
             trackMapper.insert(point);
-        } catch (org.springframework.dao.DuplicateKeyException e) {
+        } catch (DuplicateKeyException e) {
             // 多实例/重启回填竞态：回源同步库内最大 seq 后重试一次
             SeqState state = seqMap.get(point.getOrderId());
             long dbMax = trackMapper.maxSeq(point.getOrderId());

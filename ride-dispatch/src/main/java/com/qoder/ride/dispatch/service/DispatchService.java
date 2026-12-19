@@ -8,6 +8,7 @@ import com.qoder.ride.facade.location.DriverLocationDTO;
 import com.qoder.ride.facade.location.LocationFacade;
 import com.qoder.ride.facade.location.NearbyRequest;
 import com.qoder.ride.facade.push.PushFacade;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.beans.factory.annotation.Value;
@@ -20,6 +21,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -42,15 +47,15 @@ public class DispatchService {
     private int offerLimit;
 
     /** 邀约推送专用有界池：抢单广播最多 offer-limit 个司机并行推送，派单 RT 不再线性叠加单推 RT。 */
-    private final java.util.concurrent.ThreadPoolExecutor pushPool = new java.util.concurrent.ThreadPoolExecutor(
-            4, 16, 60L, java.util.concurrent.TimeUnit.SECONDS,
-            new java.util.concurrent.ArrayBlockingQueue<>(256), r -> {
+    private final ThreadPoolExecutor pushPool = new ThreadPoolExecutor(
+            4, 16, 60L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(256), r -> {
                 Thread t = new Thread(r, "ride-dispatch-push");
                 t.setDaemon(true);
                 return t;
-            }, new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy());
+            }, new ThreadPoolExecutor.CallerRunsPolicy());
 
-    @jakarta.annotation.PreDestroy
+    @PreDestroy
     public void shutdownPushPool() {
         pushPool.shutdownNow();
     }
@@ -89,7 +94,7 @@ public class DispatchService {
                 : eligible.stream().limit(offerLimit).toList();
 
         List<DriverLocationDTO> sentTargets = new ArrayList<>();
-        List<java.util.concurrent.Future<Boolean>> futures = new ArrayList<>();
+        List<Future<Boolean>> futures = new ArrayList<>();
         for (DriverLocationDTO driver : targets) {
             DriverDTO info = drivers.get(driver.getDriverId());
             Map<String, Object> data = new HashMap<>();

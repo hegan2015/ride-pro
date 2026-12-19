@@ -7,6 +7,7 @@ import com.qoder.ride.pricing.config.PricingProperties;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -104,7 +105,7 @@ class PricingServiceTest {
         night.setRate(1.2);
         properties.setPeakWindows(List.of(night));
         FareDTO f = service.quote(override("EXPRESS", 10, 20));
-        int hour = java.time.LocalTime.now().getHour();
+        int hour = LocalTime.now().getHour();
         double expected = (hour >= 22 || hour < 6) ? 1.2 : 1.0;
         assertEquals(expected, f.getPeakRate());
     }

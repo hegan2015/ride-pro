@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.qoder.ride.facade.support.SupportFacade;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.net.URI;
@@ -13,6 +14,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** 投诉/客服工单转发 cs-pro：优先签名 open 通道（X-Open-Key），未配置时回落内部 /api/tickets。 */
 @Slf4j
@@ -29,16 +31,16 @@ public class CsTicketClient {
     private SupportFacade supportFacade;
 
     /** 转发配置本地缓存 TTL（毫秒）：避免每张工单都 RPC support 拉全量配置。 */
-    @org.springframework.beans.factory.annotation.Value("${support.cs-config-cache-ms:5000}")
+    @Value("${support.cs-config-cache-ms:5000}")
     private long configCacheMs = 5000;
-    @org.springframework.beans.factory.annotation.Value("${support.cs-timeout-ms:2000}")
+    @Value("${support.cs-timeout-ms:2000}")
     private long timeoutMs = 2000;
 
     private volatile Map<String, String> cfgCache;
     private volatile long cfgCacheAt;
 
-    private final java.util.concurrent.atomic.AtomicInteger consecutiveFailures =
-            new java.util.concurrent.atomic.AtomicInteger();
+    private final AtomicInteger consecutiveFailures =
+            new AtomicInteger();
     private volatile long circuitOpenUntil;
 
     /** 返回 cs-pro 工单号；cs-pro 不可达时返回 null（本地 linkage 仍受理，离线待追）。 */

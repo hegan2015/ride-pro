@@ -37,9 +37,11 @@ import com.qoder.ride.order.dataobject.RatingDO;
 import com.qoder.ride.order.mapper.IdempotentMapper;
 import com.qoder.ride.order.mapper.OrderMapper;
 import com.qoder.ride.order.mapper.RatingMapper;
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -49,13 +51,23 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 /**
  * 订单编排中枢：本地状态机 CAS 保证流转原子性，跨域副作用（计价/派单/支付/推送）
@@ -90,13 +102,13 @@ public class OrderService {
     private com.qoder.ride.facade.support.SupportFacade supportFacade;
 
     /** 运营配置本地缓存 TTL（毫秒）：避免每次取配置都 RPC support，0 关闭缓存。 */
-    @org.springframework.beans.factory.annotation.Value("${order.config-cache-ms:5000}")
+    @Value("${order.config-cache-ms:5000}")
     private long configCacheTtlMs = 5000;
     private volatile Map<String, String> configCache;
     private volatile long configCacheAt;
 
     /** 统计聚合结果缓存 TTL（毫秒），0 关闭缓存。 */
-    @org.springframework.beans.factory.annotation.Value("${order.stats-cache-ms:5000}")
+    @Value("${order.stats-cache-ms:5000}")
     private long statsCacheTtlMs = 5000;
     private volatile OrderStatsDTO statsCache;
     private volatile long statsCacheAt;
@@ -105,7 +117,7 @@ public class OrderService {
     private static final int RECONCILE_RPC_MAP_MAX = 5000;
 
     /** 对账 RPC 节流：orderId → 上次远程核查时间（isPaid / refundSummary）。 */
-    private final Map<String, Long> reconcileRpcAt = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, Long> reconcileRpcAt = new ConcurrentHashMap<>();
     /** 对账游标（跨轮续扫，窗口内全量轮转覆盖）。 */
     private volatile long completedScanTs = Long.MIN_VALUE;
     private volatile String completedScanId = "";
@@ -113,15 +125,15 @@ public class OrderService {
     private volatile String paidScanId = "";
 
     /** 订单编排异步池：叫车前查乘客/计价并行、提交后派单/推送并行（有界 daemon）。 */
-    private final java.util.concurrent.ThreadPoolExecutor orderPool = new java.util.concurrent.ThreadPoolExecutor(
-            4, 16, 60L, java.util.concurrent.TimeUnit.SECONDS,
-            new java.util.concurrent.ArrayBlockingQueue<>(256), r -> {
+    private final ThreadPoolExecutor orderPool = new ThreadPoolExecutor(
+            4, 16, 60L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(256), r -> {
                 Thread t = new Thread(r, "ride-order-async");
                 t.setDaemon(true);
                 return t;
-            }, new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy());
+            }, new ThreadPoolExecutor.CallerRunsPolicy());
 
-    @jakarta.annotation.PreDestroy
+    @PreDestroy
     public void shutdownOrderPool() {
         orderPool.shutdownNow();
     }
@@ -197,7 +209,7 @@ public class OrderService {
         if (fb == null || fb.isBlank()) return false;
         String[] parts = fb.split(",");
         String next = parts[0].trim();
-        String rest = parts.length > 1 ? String.join(",", java.util.Arrays.copyOfRange(parts, 1, parts.length)) : null;
+        String rest = parts.length > 1 ? String.join(",", Arrays.copyOfRange(parts, 1, parts.length)) : null;
         FareDTO fare = quote(order.getOriginLat(), order.getOriginLng(), order.getDestLat(), order.getDestLng(), next, null, null);
         if (orderMapper.switchService(order.getId(), fare.getServiceType(), fare.getTotalFee(), JsonUtil.toJson(fare), fare.getDistanceKm(), rest) == 0) {
             return false;
@@ -224,9 +236,9 @@ public class OrderService {
         }
 
         // 乘客校验与计价互相独立，并行 RPC 降低叫车 RT
-        java.util.concurrent.CompletableFuture<PassengerDTO> passengerFuture = java.util.concurrent.CompletableFuture
+        CompletableFuture<PassengerDTO> passengerFuture = CompletableFuture
                 .supplyAsync(() -> passengerFacade.get(request.getPassengerId()).orThrow(), orderPool);
-        java.util.concurrent.CompletableFuture<FareDTO> fareFuture = java.util.concurrent.CompletableFuture
+        CompletableFuture<FareDTO> fareFuture = CompletableFuture
                 .supplyAsync(() -> quote(request.getOriginLat(), request.getOriginLng(),
                         request.getDestLat(), request.getDestLng(), primaryServiceType(request), null, null), orderPool);
         PassengerDTO passenger = joinFuture(passengerFuture);
@@ -276,7 +288,7 @@ public class OrderService {
                 order.getId(), passenger.getId(), order.getServiceType(), order.getEstimateFee(), order.getDistanceKm());
 
         // 派单与叫车通知并行：推送失败已在 pushPassenger 内吞掉，派单异常在 dispatch 内记录
-        java.util.concurrent.CompletableFuture<Void> dispatchFuture = java.util.concurrent.CompletableFuture.runAsync(
+        CompletableFuture<Void> dispatchFuture = CompletableFuture.runAsync(
                 () -> dispatch(order, properties.getDefaultRadiusKm()), orderPool);
         pushPassenger(order.getPassengerId(), "ORDER_CREATED", orderBrief(order));
         try {
@@ -1033,7 +1045,7 @@ public class OrderService {
         }
         Set<String> activeDriverIds;
         try {
-            activeDriverIds = new java.util.HashSet<>(orderMapper.selectActiveDriverIds());
+            activeDriverIds = new HashSet<>(orderMapper.selectActiveDriverIds());
         } catch (Exception e) {
             log.warn("BUSY 司机回收：活跃单查询失败: {}", e.getMessage());
             return;
@@ -1186,15 +1198,15 @@ public class OrderService {
     }
 
     /** 并行任务取结果：保留原业务异常语义（BizException 原样抛出，不包成系统错误）。 */
-    private static <T> T joinFuture(java.util.concurrent.CompletableFuture<T> future) {
+    private static <T> T joinFuture(CompletableFuture<T> future) {
         try {
             return future.get();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new BizException(ResultCode.SYSTEM_ERROR, "订单编排被中断");
-        } catch (java.util.concurrent.ExecutionException e) {
+        } catch (ExecutionException e) {
             Throwable cause = e.getCause();
-            while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) {
+            while (cause instanceof CompletionException && cause.getCause() != null) {
                 cause = cause.getCause();
             }
             if (cause instanceof BizException biz) {
@@ -1226,7 +1238,7 @@ public class OrderService {
             return new LinkedHashSet<>();
         }
         return Arrays.stream(csv.split(",")).map(String::trim).filter(s -> !s.isEmpty())
-                .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+                .collect(Collectors.toCollection(LinkedHashSet::new));
     }
 
     /** 行程中修改目的地：重新计价更新预估，推送司乘。 */
@@ -1265,8 +1277,8 @@ public class OrderService {
     }
 
     /** 计价快照 JSON 解析结果小容量 LRU 缓存：同一订单反复 toDTO（列表/对账/查询）避免重复反序列化。 */
-    private final Map<String, FareDTO> fareCache = java.util.Collections.synchronizedMap(
-            new java.util.LinkedHashMap<String, FareDTO>(256, 0.75f, true) {
+    private final Map<String, FareDTO> fareCache = Collections.synchronizedMap(
+            new LinkedHashMap<String, FareDTO>(256, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, FareDTO> eldest) {
                     return size() > 2048;

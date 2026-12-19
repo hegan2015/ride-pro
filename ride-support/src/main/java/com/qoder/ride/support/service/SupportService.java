@@ -19,6 +19,7 @@ import com.qoder.ride.facade.support.TicketLinkDTO;
 import com.qoder.ride.support.mapper.SupportMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
@@ -183,7 +184,7 @@ public class SupportService {
 
     // ---- 配置 ----
     /** 运营配置进程内短 TTL 缓存：调用方（计价/下单/网关）每次 quote/下单多次读配置不再反复查库；写侧本机即失效。 */
-    @org.springframework.beans.factory.annotation.Value("${support.config-cache-ms:5000}")
+    @Value("${support.config-cache-ms:5000}")
     private long configCacheTtlMs = 5000;
     private volatile Map<String, String> configCache;
     private volatile long configCacheAt;
