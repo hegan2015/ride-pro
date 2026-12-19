@@ -25,4 +25,10 @@ public interface RatingMapper {
     @Select("SELECT AVG(score) FROM (SELECT r.score FROM order_rating r JOIN ride_order o ON r.order_id=o.id "
             + "WHERE o.driver_id=#{driverId} AND r.role='passenger' ORDER BY r.created_at DESC LIMIT 20) t")
     Double avgScoreForDriver(String driverId);
+
+    /** 司机近期已完成订单的乘客评价（单 SQL 聚合，替代逐单 selectByOrder 的 N+1）。 */
+    @Select("SELECT r.* FROM order_rating r JOIN ride_order o ON r.order_id=o.id "
+            + "WHERE o.driver_id=#{driverId} AND r.role='passenger' AND o.actual_fee IS NOT NULL "
+            + "ORDER BY r.created_at DESC, o.id DESC LIMIT #{limit}")
+    List<RatingDO> selectPassengerRatingsByDriver(@Param("driverId") String driverId, @Param("limit") int limit);
 }

@@ -47,6 +47,20 @@ public class PaymentProClient {
     private String callbackBaseUrl;
     private HttpClient http;
 
+    /** OpenAPI 单次调用超时：默认 2s，避免 payment-pro 抖动拖垮订单/镜像线程（doFinal 后 Mac 自动复位可复用）。 */
+    @Value("${payment.pro.http-timeout-ms:2000}")
+    private long httpTimeoutMs = 2000;
+
+    private final ThreadLocal<Mac> macHolder = ThreadLocal.withInitial(() -> {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(appSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return mac;
+        } catch (Exception e) {
+            throw new IllegalStateException("签名初始化失败", e);
+        }
+    });
+
     public PaymentProClient(@Value("${payment.pro.config-file:./config/payment-pro.properties}") String configFile) {
         File file = new File(configFile);
         if (!file.isFile()) {
@@ -65,7 +79,7 @@ public class PaymentProClient {
             merchantMemberId = props.getProperty("merchant-member-id");
             callbackBaseUrl = props.getProperty("callback-base-url", "http://127.0.0.1:8090");
             http = HttpClient.newBuilder()
-                    .connectTimeout(Duration.ofSeconds(3))
+                    .connectTimeout(Duration.ofSeconds(2))
                     .sslContext(trustPaymentProCert(props.getProperty("cert-path", "config/payment-pro-cert.pem")))
                     .build();
             enabled = true;
@@ -248,7 +262,7 @@ public class PaymentProClient {
             body.put("sign", sign(body));
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(baseUrl + "/openapi/" + endpoint))
-                    .timeout(Duration.ofSeconds(10))
+                    .timeout(Duration.ofMillis(httpTimeoutMs > 0 ? httpTimeoutMs : 2000))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body), StandardCharsets.UTF_8))
                     .build();
@@ -284,8 +298,7 @@ public class PaymentProClient {
             sb.append(e.getKey()).append('=').append(e.getValue());
         }
         try {
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(appSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            Mac mac = macHolder.get();
             return HexFormat.of().formatHex(mac.doFinal(sb.toString().getBytes(StandardCharsets.UTF_8)));
         } catch (Exception e) {
             throw new IllegalStateException("签名计算失败", e);

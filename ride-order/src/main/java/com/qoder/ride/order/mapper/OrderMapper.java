@@ -44,10 +44,41 @@ public interface OrderMapper {
     @Select("SELECT * FROM ride_order WHERE status=#{status} ORDER BY created_at, id")
     List<OrderDO> selectByStatus(String status);
 
+    @Select("SELECT * FROM ride_order ORDER BY created_at DESC, id DESC LIMIT #{limit}")
+    List<OrderDO> selectAllLimit(@Param("limit") int limit);
+
+    @Select("SELECT * FROM ride_order WHERE passenger_id=#{passengerId} ORDER BY created_at DESC, id DESC LIMIT #{limit}")
+    List<OrderDO> selectByPassengerLimit(@Param("passengerId") String passengerId, @Param("limit") int limit);
+
+    @Select("SELECT * FROM ride_order WHERE driver_id=#{driverId} ORDER BY created_at DESC, id DESC LIMIT #{limit}")
+    List<OrderDO> selectByDriverLimit(@Param("driverId") String driverId, @Param("limit") int limit);
+
+    @Select("SELECT * FROM ride_order WHERE status=#{status} ORDER BY created_at, id LIMIT #{limit}")
+    List<OrderDO> selectByStatusLimit(@Param("status") String status, @Param("limit") int limit);
+
     /** 司机的活跃单（含待支付）：BUSY 司机回收判定依据。 */
     @Select("SELECT * FROM ride_order WHERE driver_id=#{driverId} "
             + "AND status IN ('ACCEPTED','ARRIVED','IN_PROGRESS','COMPLETED')")
     List<OrderDO> selectActiveByDriver(String driverId);
+
+    /** 存在活跃单的司机 ID 集合：批量替代逐司机 selectActiveByDriver。 */
+    @Select("SELECT DISTINCT driver_id FROM ride_order WHERE driver_id IS NOT NULL "
+            + "AND status IN ('ACCEPTED','ARRIVED','IN_PROGRESS','COMPLETED')")
+    List<String> selectActiveDriverIds();
+
+    /** 对账（COMPLETED）：时间窗 + 游标分页，避免全量加载历史单。 */
+    @Select("SELECT * FROM ride_order WHERE status='COMPLETED' AND completed_at >= #{since} "
+            + "AND (completed_at > #{cursorTs} OR (completed_at = #{cursorTs} AND id > #{cursorId})) "
+            + "ORDER BY completed_at, id LIMIT #{limit}")
+    List<OrderDO> selectCompletedForReconcile(@Param("since") long since, @Param("cursorTs") long cursorTs,
+                                              @Param("cursorId") String cursorId, @Param("limit") int limit);
+
+    /** 对账（PAID）：时间窗 + 游标分页，避免全量加载历史单。 */
+    @Select("SELECT * FROM ride_order WHERE status='PAID' AND paid_at >= #{since} "
+            + "AND (paid_at > #{cursorTs} OR (paid_at = #{cursorTs} AND id > #{cursorId})) "
+            + "ORDER BY paid_at, id LIMIT #{limit}")
+    List<OrderDO> selectPaidForReconcile(@Param("since") long since, @Param("cursorTs") long cursorTs,
+                                         @Param("cursorId") String cursorId, @Param("limit") int limit);
 
     /** 抢单 CAS：DISPATCHING→ACCEPTED，仅一个司机能成功。 */
     @Update("UPDATE ride_order SET status='ACCEPTED', driver_id=#{driverId}, driver_name=#{driverName}, "

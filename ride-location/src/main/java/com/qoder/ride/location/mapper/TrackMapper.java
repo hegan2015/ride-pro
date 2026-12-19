@@ -14,6 +14,9 @@ public interface TrackMapper {
     @Select("SELECT COALESCE(MAX(seq),0)+1 FROM trip_track WHERE order_id=#{orderId}")
     long nextSeq(String orderId);
 
+    @Select("SELECT COALESCE(MAX(seq),0) FROM trip_track WHERE order_id=#{orderId}")
+    long maxSeq(@Param("orderId") String orderId);
+
     @Insert("INSERT INTO trip_track(order_id,seq,lat,lng,ts) VALUES(#{orderId},#{seq},#{lat},#{lng},#{ts})")
     int insert(TrackPointDO point);
 

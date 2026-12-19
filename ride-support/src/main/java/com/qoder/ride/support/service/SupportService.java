@@ -182,18 +182,38 @@ public class SupportService {
     }
 
     // ---- 配置 ----
+    /** 运营配置进程内短 TTL 缓存：调用方（计价/下单/网关）每次 quote/下单多次读配置不再反复查库；写侧本机即失效。 */
+    @org.springframework.beans.factory.annotation.Value("${support.config-cache-ms:5000}")
+    private long configCacheTtlMs = 5000;
+    private volatile Map<String, String> configCache;
+    private volatile long configCacheAt;
+
     public Map<String, String> allConfig() {
-        Map<String, String> out = new LinkedHashMap<>();
-        for (Map<String, Object> row : mapper.selectConfig()) {
-            Object k = row.get("cfg_key");
-            Object v = row.get("cfg_value");
-            if (k != null) out.put(String.valueOf(k), v == null ? "" : String.valueOf(v));
+        long now = System.currentTimeMillis();
+        Map<String, String> cached = configCache;
+        if (configCacheTtlMs > 0 && cached != null && now - configCacheAt < configCacheTtlMs) {
+            return cached;
         }
-        return out;
+        synchronized (this) {
+            now = System.currentTimeMillis();
+            if (configCacheTtlMs > 0 && configCache != null && now - configCacheAt < configCacheTtlMs) {
+                return configCache;
+            }
+            Map<String, String> out = new LinkedHashMap<>();
+            for (Map<String, Object> row : mapper.selectConfig()) {
+                Object k = row.get("cfg_key");
+                Object v = row.get("cfg_value");
+                if (k != null) out.put(String.valueOf(k), v == null ? "" : String.valueOf(v));
+            }
+            configCache = out;
+            configCacheAt = now;
+            return out;
+        }
     }
 
     public void setConfig(String key, String value) {
         mapper.upsertConfig(key, value, System.currentTimeMillis());
+        configCache = null;
         log.info("配置更新 key={}", key);
     }
 

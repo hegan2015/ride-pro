@@ -27,6 +27,9 @@ dubbo:
   protocol:
     name: dubbo
     port: ${DRIVER_DUBBO_PORT:20902}
+    threadpool: fixed
+    threads: ${DUBBO_THREADS:200}
+    queues: 0
   provider:
     timeout: 5000
     retries: 0

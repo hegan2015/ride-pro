@@ -39,6 +39,35 @@ public class LocationService {
     @DubboReference
     private PushFacade pushFacade;
 
+    /** 轨迹 seq 进程内分配：首点从库回填，后续原子自增，免每点一次 MAX(seq) 查询；冲突时回源重试。 */
+    private final java.util.concurrent.ConcurrentHashMap<String, SeqState> seqMap = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final int SEQ_MAP_MAX = 5000;
+    private static final long SEQ_IDLE_EVICT_MS = 3_600_000L;
+
+    private static final class SeqState {
+        final java.util.concurrent.atomic.AtomicLong seq;
+        volatile long lastUsedAt;
+
+        SeqState(long initial) {
+            this.seq = new java.util.concurrent.atomic.AtomicLong(initial);
+            this.lastUsedAt = System.currentTimeMillis();
+        }
+    }
+
+    /** 实时位置转发异步化：上报不等待推送 RPC；队列满丢最旧（位置点时效性强）。 */
+    private final java.util.concurrent.ThreadPoolExecutor pushPool = new java.util.concurrent.ThreadPoolExecutor(
+            2, 8, 60L, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.ArrayBlockingQueue<>(1000), r -> {
+                Thread t = new Thread(r, "ride-location-push");
+                t.setDaemon(true);
+                return t;
+            }, new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+
+    @jakarta.annotation.PreDestroy
+    public void shutdownPushPool() {
+        pushPool.shutdownNow();
+    }
+
     public void report(LocationReportRequest request) {
         if (request.getDriverId() == null || request.getDriverId().isBlank()) {
             throw new BizException(ResultCode.PARAM_ERROR, "司机 ID 必填");
@@ -56,37 +85,81 @@ public class LocationService {
         if (request.getOrderId() != null && !request.getOrderId().isBlank()) {
             TrackPointDO point = new TrackPointDO();
             point.setOrderId(request.getOrderId());
-            point.setSeq(trackMapper.nextSeq(request.getOrderId()));
+            point.setSeq(nextSeq(request.getOrderId(), now));
             point.setLat(request.getLat());
             point.setLng(request.getLng());
             point.setTs(now);
-            trackMapper.insert(point);
+            insertTrack(point);
             if (request.getPassengerId() != null && !request.getPassengerId().isBlank()) {
+                String orderId = request.getOrderId();
+                String driverId = request.getDriverId();
+                String passengerId = request.getPassengerId();
                 try {
-                    Map<String, Object> data = new HashMap<>();
-                    data.put("orderId", request.getOrderId());
-                    data.put("driverId", request.getDriverId());
-                    data.put("lat", request.getLat());
-                    data.put("lng", request.getLng());
-                    data.put("ts", now);
-                    pushFacade.pushToPassenger(request.getPassengerId(), "DRIVER_LOCATION", data);
+                    pushPool.execute(() -> {
+                        try {
+                            Map<String, Object> data = new HashMap<>();
+                            data.put("orderId", orderId);
+                            data.put("driverId", driverId);
+                            data.put("lat", request.getLat());
+                            data.put("lng", request.getLng());
+                            data.put("ts", now);
+                            pushFacade.pushToPassenger(passengerId, "DRIVER_LOCATION", data);
+                        } catch (Exception e) {
+                            log.warn("实时位置转发失败 orderId={}: {}", orderId, e.getMessage());
+                        }
+                    });
                 } catch (Exception e) {
-                    log.warn("实时位置转发失败 orderId={}: {}", request.getOrderId(), e.getMessage());
+                    log.warn("实时位置转发入队失败 orderId={}: {}", orderId, e.getMessage());
                 }
             }
         }
         log.debug("位置上报 driverId={} lat={} lng={}", request.getDriverId(), request.getLat(), request.getLng());
     }
 
+    private long nextSeq(String orderId, long now) {
+        SeqState state = seqMap.get(orderId);
+        if (state == null) {
+            long dbMax = trackMapper.maxSeq(orderId);
+            SeqState created = new SeqState(dbMax);
+            SeqState prev = seqMap.putIfAbsent(orderId, created);
+            state = prev != null ? prev : created;
+        }
+        state.lastUsedAt = now;
+        long seq = state.seq.incrementAndGet();
+        if (seqMap.size() > SEQ_MAP_MAX) {
+            seqMap.entrySet().removeIf(e -> now - e.getValue().lastUsedAt > SEQ_IDLE_EVICT_MS);
+        }
+        return seq;
+    }
+
+    private void insertTrack(TrackPointDO point) {
+        try {
+            trackMapper.insert(point);
+        } catch (org.springframework.dao.DuplicateKeyException e) {
+            // 多实例/重启回填竞态：回源同步库内最大 seq 后重试一次
+            SeqState state = seqMap.get(point.getOrderId());
+            long dbMax = trackMapper.maxSeq(point.getOrderId());
+            if (state != null) {
+                state.seq.accumulateAndGet(dbMax, Math::max);
+            }
+            point.setSeq(nextSeq(point.getOrderId(), System.currentTimeMillis()));
+            trackMapper.insert(point);
+        }
+    }
+
     public List<DriverLocationDTO> nearby(NearbyRequest request) {
         requireCoord(request.getLat(), request.getLng());
         double radius = request.getRadiusKm() == null ? 5.0 : request.getRadiusKm();
         int limit = request.getLimit() == null ? 10 : request.getLimit();
-        Set<String> onlineDrivers = onlineDriverIds();
         double dLat = radius / 111.0;
         double dLng = radius / (111.0 * Math.max(0.01, Math.cos(Math.toRadians(request.getLat()))));
-        return locationMapper.selectInBox(request.getLat() - dLat, request.getLat() + dLat,
-                        request.getLng() - dLng, request.getLng() + dLng).stream()
+        List<DriverLocationDO> inBox = locationMapper.selectInBox(request.getLat() - dLat, request.getLat() + dLat,
+                request.getLng() - dLng, request.getLng() + dLng);
+        if (inBox.isEmpty()) {
+            return List.of();
+        }
+        Set<String> onlineDrivers = onlineDriverIds(inBox.stream().map(DriverLocationDO::getDriverId).distinct().toList());
+        return inBox.stream()
                 .filter(loc -> onlineDrivers.contains(loc.getDriverId()))
                 .map(loc -> toDTO(loc, GeoUtil.distanceKm(request.getLat(), request.getLng(), loc.getLat(), loc.getLng())))
                 .filter(dto -> dto.getDistanceKm() <= radius)
@@ -115,8 +188,8 @@ public class LocationService {
         }).toList();
     }
 
-    private Set<String> onlineDriverIds() {
-        return driverFacade.list().orThrow().stream()
+    private Set<String> onlineDriverIds(List<String> candidateDriverIds) {
+        return driverFacade.listByIds(candidateDriverIds).orThrow().stream()
                 .filter(d -> "ONLINE".equals(d.getStatus()))
                 .map(DriverDTO::getId)
                 .collect(Collectors.toSet());

@@ -46,27 +46,65 @@ public class HealthService {
     @Value("${registry.health-url}")
     private String registryHealthUrl;
 
+    /** 健康聚合结果短缓存（毫秒）：探测本身并行化后仍缓存 1s，避免多端轮询放大探测压力。 */
+    @Value("${gateway.health-cache-ms:1000}")
+    private long healthCacheMs = 1000;
+    private volatile Map<String, Object> cachedResult;
+    private volatile long cachedAt;
+
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofMillis(800)).build();
 
+    private final java.util.concurrent.ExecutorService pingPool = java.util.concurrent.Executors.newFixedThreadPool(10, r -> {
+        Thread t = new Thread(r, "ride-gateway-health");
+        t.setDaemon(true);
+        return t;
+    });
+
+    @jakarta.annotation.PreDestroy
+    public void shutdownPingPool() {
+        pingPool.shutdownNow();
+    }
+
     public Map<String, Object> aggregate() {
-        List<Map<String, Object>> services = new ArrayList<>();
-        services.add(row("ride-passenger", 20901, ping(passengerHealth)));
-        services.add(row("ride-driver", 20902, ping(driverHealth)));
-        services.add(row("ride-location", 20903, ping(locationHealth)));
-        services.add(row("ride-pricing", 20904, ping(pricingHealth)));
-        services.add(row("ride-order", 20905, ping(orderHealth)));
-        services.add(row("ride-dispatch", 20906, ping(dispatchHealth)));
-        services.add(row("ride-payment", 20907, ping(paymentHealth)));
-        services.add(row("ride-push", 20908, ping(pushHealth)));
-        services.add(row("ride-support", 20910, ping(supportHealth)));
-        boolean registryOk = registryUp();
+        long now = System.currentTimeMillis();
+        Map<String, Object> cached = cachedResult;
+        if (healthCacheMs > 0 && cached != null && now - cachedAt < healthCacheMs) {
+            return cached;
+        }
+        // 9 域 ping + 注册中心探针并行执行：最坏耗时由 9×1.5s 串行降为约 1×1.5s
+        java.util.concurrent.CompletableFuture<Boolean> registryFuture =
+                java.util.concurrent.CompletableFuture.supplyAsync(this::registryUp, pingPool);
+        List<java.util.concurrent.CompletableFuture<Map<String, Object>>> rows = new ArrayList<>();
+        rows.add(pingAsync("ride-passenger", 20901, passengerHealth));
+        rows.add(pingAsync("ride-driver", 20902, driverHealth));
+        rows.add(pingAsync("ride-location", 20903, locationHealth));
+        rows.add(pingAsync("ride-pricing", 20904, pricingHealth));
+        rows.add(pingAsync("ride-order", 20905, orderHealth));
+        rows.add(pingAsync("ride-dispatch", 20906, dispatchHealth));
+        rows.add(pingAsync("ride-payment", 20907, paymentHealth));
+        rows.add(pingAsync("ride-push", 20908, pushHealth));
+        rows.add(pingAsync("ride-support", 20910, supportHealth));
+        List<Map<String, Object>> services = new ArrayList<>(rows.size());
+        for (java.util.concurrent.CompletableFuture<Map<String, Object>> future : rows) {
+            services.add(future.join());
+        }
+        boolean registryOk = Boolean.TRUE.equals(registryFuture.join());
         boolean allOk = registryOk && services.stream().allMatch(s -> Boolean.TRUE.equals(s.get("ok")));
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("registry", Map.of("ok", registryOk));
         result.put("services", services);
         result.put("allOk", allOk);
+        if (healthCacheMs > 0) {
+            cachedResult = result;
+            cachedAt = System.currentTimeMillis();
+        }
         return result;
+    }
+
+    private java.util.concurrent.CompletableFuture<Map<String, Object>> pingAsync(
+            String service, int port, HealthFacade facade) {
+        return java.util.concurrent.CompletableFuture.supplyAsync(() -> row(service, port, ping(facade)), pingPool);
     }
 
     private Map<String, Object> row(String service, int port, boolean ok) {

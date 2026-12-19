@@ -24,6 +24,13 @@ public interface DriverMapper {
     @Select("SELECT * FROM driver ORDER BY created_at, id")
     List<DriverDO> selectAll();
 
+    @Select("<script>SELECT * FROM driver WHERE id IN "
+            + "<foreach item='id' collection='ids' open='(' separator=',' close=')'>#{id}</foreach></script>")
+    List<DriverDO> selectByIds(@Param("ids") List<String> ids);
+
+    @Select("SELECT * FROM driver WHERE status=#{status} ORDER BY created_at, id")
+    List<DriverDO> selectByStatus(@Param("status") String status);
+
     @Update("UPDATE driver SET status=#{status}, updated_at=#{now} WHERE id=#{id}")
     int updateStatus(@Param("id") String id, @Param("status") String status, @Param("now") long now);
 

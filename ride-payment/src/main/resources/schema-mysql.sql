@@ -26,8 +26,11 @@ CREATE TABLE IF NOT EXISTS ledger_entry (
     status        VARCHAR(16) NOT NULL DEFAULT 'CONFIRMED',
     pp_receipt    VARCHAR(64),
     INDEX idx_ledger_user (user_id),
-    INDEX idx_ledger_order (order_id)
+    INDEX idx_ledger_order (order_id),
+    INDEX idx_ledger_user_created (user_id, created_at)
 );
+-- 存量 MySQL 库在线补索引（幂等检查后执行）：
+-- ALTER TABLE ledger_entry ADD INDEX idx_ledger_user_created (user_id, created_at);
 
 CREATE TABLE IF NOT EXISTS idempotent_record (
     request_id  VARCHAR(64) PRIMARY KEY,

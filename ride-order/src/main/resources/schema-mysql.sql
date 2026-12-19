@@ -54,8 +54,11 @@ CREATE TABLE IF NOT EXISTS ride_order (
     actual_fare_json    TEXT,
     INDEX idx_order_passenger (passenger_id),
     INDEX idx_order_driver (driver_id),
-    INDEX idx_order_status (status)
+    INDEX idx_order_status (status),
+    INDEX idx_order_status_created (status, created_at)
 );
+-- 存量 MySQL 库在线补索引（幂等检查后执行）：
+-- ALTER TABLE ride_order ADD INDEX idx_order_status_created (status, created_at);
 
 CREATE TABLE IF NOT EXISTS idempotent_record (
     request_id  VARCHAR(64) PRIMARY KEY,

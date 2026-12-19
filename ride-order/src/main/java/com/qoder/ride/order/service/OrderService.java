@@ -89,23 +89,84 @@ public class OrderService {
     @DubboReference
     private com.qoder.ride.facade.support.SupportFacade supportFacade;
 
-    /** 运营配置（ride-support）覆盖默认参数；support 不可达时回落本地默认，保证交易不中断。 */
+    /** 运营配置本地缓存 TTL（毫秒）：避免每次取配置都 RPC support，0 关闭缓存。 */
+    @org.springframework.beans.factory.annotation.Value("${order.config-cache-ms:5000}")
+    private long configCacheTtlMs = 5000;
+    private volatile Map<String, String> configCache;
+    private volatile long configCacheAt;
+
+    /** 统计聚合结果缓存 TTL（毫秒），0 关闭缓存。 */
+    @org.springframework.beans.factory.annotation.Value("${order.stats-cache-ms:5000}")
+    private long statsCacheTtlMs = 5000;
+    private volatile OrderStatsDTO statsCache;
+    private volatile long statsCacheAt;
+
+    private static final int LIST_LIMIT = 500;
+    private static final int RECONCILE_RPC_MAP_MAX = 5000;
+
+    /** 对账 RPC 节流：orderId → 上次远程核查时间（isPaid / refundSummary）。 */
+    private final Map<String, Long> reconcileRpcAt = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 对账游标（跨轮续扫，窗口内全量轮转覆盖）。 */
+    private volatile long completedScanTs = Long.MIN_VALUE;
+    private volatile String completedScanId = "";
+    private volatile long paidScanTs = Long.MIN_VALUE;
+    private volatile String paidScanId = "";
+
+    /** 订单编排异步池：叫车前查乘客/计价并行、提交后派单/推送并行（有界 daemon）。 */
+    private final java.util.concurrent.ThreadPoolExecutor orderPool = new java.util.concurrent.ThreadPoolExecutor(
+            4, 16, 60L, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.ArrayBlockingQueue<>(256), r -> {
+                Thread t = new Thread(r, "ride-order-async");
+                t.setDaemon(true);
+                return t;
+            }, new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy());
+
+    @jakarta.annotation.PreDestroy
+    public void shutdownOrderPool() {
+        orderPool.shutdownNow();
+    }
+
+    private Map<String, String> config() {
+        if (supportFacade == null) {
+            return Map.of();
+        }
+        long now = System.currentTimeMillis();
+        Map<String, String> cached = configCache;
+        if (configCacheTtlMs > 0 && configCacheAt > 0 && now - configCacheAt < configCacheTtlMs && cached != null) {
+            return cached;
+        }
+        synchronized (this) {
+            now = System.currentTimeMillis();
+            if (configCacheTtlMs > 0 && configCacheAt > 0 && now - configCacheAt < configCacheTtlMs && configCache != null) {
+                return configCache;
+            }
+            try {
+                Map<String, String> fresh = supportFacade.allConfig().orThrow();
+                configCache = fresh == null ? Map.of() : fresh;
+                configCacheAt = now;
+            } catch (Exception e) {
+                return configCache == null ? Map.of() : configCache;
+            }
+            return configCache;
+        }
+    }
+
+    /** 运营配置（ride-support）覆盖默认参数；support 不可达时沿用旧缓存或回落本地默认，保证交易不中断。 */
     private long cfgLong(String key, long def) {
+        String v = config().get(key);
+        if (v == null || v.isBlank()) {
+            return def;
+        }
         try {
-            String v = supportFacade.allConfig().orThrow().get(key);
-            return v == null || v.isBlank() ? def : Long.parseLong(v.trim());
-        } catch (Exception e) {
+            return Long.parseLong(v.trim());
+        } catch (NumberFormatException e) {
             return def;
         }
     }
 
     private String cfgStr(String key, String def) {
-        try {
-            String v = supportFacade.allConfig().orThrow().get(key);
-            return v == null || v.isBlank() ? def : v.trim();
-        } catch (Exception e) {
-            return def;
-        }
+        String v = config().get(key);
+        return v == null || v.isBlank() ? def : v.trim();
     }
 
     /** 车型→可接司机车型：拼车/特惠由快车接，优享/豪华由专车接，其余精确匹配（与派单一致）。 */
@@ -162,12 +223,17 @@ public class OrderService {
             return JsonUtil.fromJson(existing.getResultJson(), OrderDTO.class);
         }
 
-        PassengerDTO passenger = passengerFacade.get(request.getPassengerId()).orThrow();
+        // 乘客校验与计价互相独立，并行 RPC 降低叫车 RT
+        java.util.concurrent.CompletableFuture<PassengerDTO> passengerFuture = java.util.concurrent.CompletableFuture
+                .supplyAsync(() -> passengerFacade.get(request.getPassengerId()).orThrow(), orderPool);
+        java.util.concurrent.CompletableFuture<FareDTO> fareFuture = java.util.concurrent.CompletableFuture
+                .supplyAsync(() -> quote(request.getOriginLat(), request.getOriginLng(),
+                        request.getDestLat(), request.getDestLng(), primaryServiceType(request), null, null), orderPool);
+        PassengerDTO passenger = joinFuture(passengerFuture);
         if (Boolean.TRUE.equals(passenger.getBlocked())) {
             throw new BizException(ResultCode.CONFLICT, "乘客已被封禁，禁止叫车: " + request.getPassengerId());
         }
-        FareDTO fare = quote(request.getOriginLat(), request.getOriginLng(),
-                request.getDestLat(), request.getDestLng(), primaryServiceType(request), null, null);
+        FareDTO fare = joinFuture(fareFuture);
 
         long now = System.currentTimeMillis();
         OrderDO order = new OrderDO();
@@ -209,8 +275,17 @@ public class OrderService {
         log.info("乘客叫车 orderId={} passengerId={} serviceType={} estimateFee={} distanceKm={}",
                 order.getId(), passenger.getId(), order.getServiceType(), order.getEstimateFee(), order.getDistanceKm());
 
-        dispatch(order, properties.getDefaultRadiusKm());
+        // 派单与叫车通知并行：推送失败已在 pushPassenger 内吞掉，派单异常在 dispatch 内记录
+        java.util.concurrent.CompletableFuture<Void> dispatchFuture = java.util.concurrent.CompletableFuture.runAsync(
+                () -> dispatch(order, properties.getDefaultRadiusKm()), orderPool);
         pushPassenger(order.getPassengerId(), "ORDER_CREATED", orderBrief(order));
+        try {
+            dispatchFuture.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            log.warn("派单异步执行异常 orderId={}: {}", order.getId(), e.getMessage());
+        }
         return dto;
     }
 
@@ -680,19 +755,19 @@ public class OrderService {
     }
 
     public List<OrderDTO> list() {
-        return orderMapper.selectAll().stream().map(this::toDTO).toList();
+        return orderMapper.selectAllLimit(LIST_LIMIT).stream().map(this::toDTO).toList();
     }
 
     public List<OrderDTO> listByPassenger(String passengerId) {
-        return orderMapper.selectByPassenger(passengerId).stream().map(this::toDTO).toList();
+        return orderMapper.selectByPassengerLimit(passengerId, LIST_LIMIT).stream().map(this::toDTO).toList();
     }
 
     public List<OrderDTO> listByDriver(String driverId) {
-        return orderMapper.selectByDriver(driverId).stream().map(this::toDTO).toList();
+        return orderMapper.selectByDriverLimit(driverId, LIST_LIMIT).stream().map(this::toDTO).toList();
     }
 
     public List<OrderDTO> listByStatus(String status) {
-        return orderMapper.selectByStatus(status).stream().map(this::toDTO).toList();
+        return orderMapper.selectByStatusLimit(status, LIST_LIMIT).stream().map(this::toDTO).toList();
     }
 
     public PageDTO<OrderDTO> query(OrderQuery query) {
@@ -717,7 +792,26 @@ public class OrderService {
         return PageDTO.of(items, total, page, size);
     }
 
+    /** 管理端统计：短 TTL 缓存，避免每次打开面板都打 8 次全表聚合。 */
     public OrderStatsDTO stats() {
+        long now = System.currentTimeMillis();
+        OrderStatsDTO cached = statsCache;
+        if (statsCacheTtlMs > 0 && statsCacheAt > 0 && now - statsCacheAt < statsCacheTtlMs && cached != null) {
+            return cached;
+        }
+        synchronized (this) {
+            now = System.currentTimeMillis();
+            if (statsCacheTtlMs > 0 && statsCacheAt > 0 && now - statsCacheAt < statsCacheTtlMs && statsCache != null) {
+                return statsCache;
+            }
+            OrderStatsDTO dto = computeStats();
+            statsCache = dto;
+            statsCacheAt = now;
+            return dto;
+        }
+    }
+
+    private OrderStatsDTO computeStats() {
         OrderStatsDTO dto = new OrderStatsDTO();
         long total = orderMapper.count(new HashMap<>());
         dto.setTotalOrders(total);
@@ -768,52 +862,127 @@ public class OrderService {
     /**
      * 支付/退款对账：支付域流水与动账同事务提交（流水在即钱已动），订单未同步的崩溃窗口
      * 宽限期后自动完结/同步，进程重启后自愈，不依赖客户端重试。顺带催付与免密自动扣款。
+     * 仅扫描最近 reconcileWindowMs 内完单/支付的订单（游标分批轮转），同一订单远程核查间隔不低于
+     * reconcileRpcIntervalMs，避免历史单长期每 5s 打一次 RPC。
      */
     @Scheduled(fixedDelayString = "${order.reconcile-interval-ms:5000}")
     public void reconcilePaid() {
         long now = System.currentTimeMillis();
-        for (OrderDO order : orderMapper.selectByStatus("COMPLETED")) {
-            Long completedAt = order.getCompletedAt();
-            if (completedAt == null) {
-                continue;
+        long windowStart = now - Math.max(properties.getReconcileWindowMs(), 60_000L);
+        int batch = Math.max(1, properties.getReconcileBatchSize());
+
+        int scanned = 0;
+        while (scanned < batch) {
+            int limit = batch - scanned;
+            List<OrderDO> page = orderMapper.selectCompletedForReconcile(windowStart, completedScanTs, completedScanId, limit);
+            if (page.isEmpty()) {
+                completedScanTs = Long.MIN_VALUE;
+                completedScanId = "";
+                break;
             }
-            remindOrAutoPay(order, now);
-            if (now - completedAt < properties.getReconcileGraceMs()) {
-                continue;
-            }
-            try {
-                if (Boolean.TRUE.equals(paymentFacade.isPaid(order.getId()).orThrow())) {
-                    log.warn("对账发现已扣款未完结订单，自动完结 orderId={}", order.getId());
-                    finalizePaid(order);
+            for (OrderDO order : page) {
+                Long completedAt = order.getCompletedAt();
+                if (completedAt == null) {
+                    continue;
                 }
-            } catch (Exception e) {
-                log.warn("支付对账失败 orderId={}: {}", order.getId(), e.getMessage());
+                remindOrAutoPay(order, now);
+                if (now - completedAt < properties.getReconcileGraceMs()) {
+                    continue;
+                }
+                if (!rpcThrottleAllow("PAY:" + order.getId(), now)) {
+                    continue;
+                }
+                try {
+                    if (Boolean.TRUE.equals(paymentFacade.isPaid(order.getId()).orThrow())) {
+                        log.warn("对账发现已扣款未完结订单，自动完结 orderId={}", order.getId());
+                        finalizePaid(order);
+                    }
+                } catch (Exception e) {
+                    log.warn("支付对账失败 orderId={}: {}", order.getId(), e.getMessage());
+                }
+            }
+            scanned += page.size();
+            OrderDO last = page.get(page.size() - 1);
+            if (last.getCompletedAt() != null) {
+                completedScanTs = last.getCompletedAt();
+                completedScanId = last.getId();
+            }
+            if (page.size() < limit) {
+                completedScanTs = Long.MIN_VALUE;
+                completedScanId = "";
+                break;
             }
         }
-        for (OrderDO order : orderMapper.selectByStatus("PAID")) {
-            Long paidAt = order.getPaidAt();
-            if (paidAt == null || now - paidAt < properties.getReconcileGraceMs()) {
-                continue;
+
+        scanned = 0;
+        while (scanned < batch) {
+            int limit = batch - scanned;
+            List<OrderDO> page = orderMapper.selectPaidForReconcile(windowStart, paidScanTs, paidScanId, limit);
+            if (page.isEmpty()) {
+                paidScanTs = Long.MIN_VALUE;
+                paidScanId = "";
+                break;
             }
-            try {
-                RefundSummaryDTO summary = paymentFacade.refundSummary(order.getId()).orThrow();
-                long total = summary.getTotalAmount() == null ? 0 : summary.getTotalAmount();
-                int count = summary.getCount() == null ? 0 : summary.getCount();
-                long refunded = order.getRefundedAmount() == null ? 0 : order.getRefundedAmount();
-                int refundCount = order.getRefundCount() == null ? 0 : order.getRefundCount();
-                if (total > refunded || count > refundCount) {
-                    log.warn("对账发现退款未同步订单，自动同步 orderId={} refundedTotal={}", order.getId(), total);
-                    syncRefundState(order, "退款对账自动完结");
+            for (OrderDO order : page) {
+                Long paidAt = order.getPaidAt();
+                if (paidAt == null || now - paidAt < properties.getReconcileGraceMs()) {
+                    continue;
                 }
-            } catch (Exception e) {
-                log.warn("退款对账失败 orderId={}: {}", order.getId(), e.getMessage());
+                if (!rpcThrottleAllow("REFUND:" + order.getId(), now)) {
+                    continue;
+                }
+                try {
+                    RefundSummaryDTO summary = paymentFacade.refundSummary(order.getId()).orThrow();
+                    long total = summary.getTotalAmount() == null ? 0 : summary.getTotalAmount();
+                    int count = summary.getCount() == null ? 0 : summary.getCount();
+                    long refunded = order.getRefundedAmount() == null ? 0 : order.getRefundedAmount();
+                    int refundCount = order.getRefundCount() == null ? 0 : order.getRefundCount();
+                    if (total > refunded || count > refundCount) {
+                        log.warn("对账发现退款未同步订单，自动同步 orderId={} refundedTotal={}", order.getId(), total);
+                        syncRefundState(order, "退款对账自动完结");
+                    }
+                } catch (Exception e) {
+                    log.warn("退款对账失败 orderId={}: {}", order.getId(), e.getMessage());
+                }
+            }
+            scanned += page.size();
+            OrderDO last = page.get(page.size() - 1);
+            if (last.getPaidAt() != null) {
+                paidScanTs = last.getPaidAt();
+                paidScanId = last.getId();
+            }
+            if (page.size() < limit) {
+                paidScanTs = Long.MIN_VALUE;
+                paidScanId = "";
+                break;
             }
         }
+    }
+
+    /** 对账远程核查节流：同一订单间隔不足 reconcileRpcIntervalMs 直接跳过；Map 超限时清理陈旧条目。 */
+    private boolean rpcThrottleAllow(String key, long now) {
+        Long last = reconcileRpcAt.get(key);
+        if (last != null && now - last < properties.getReconcileRpcIntervalMs()) {
+            return false;
+        }
+        if (reconcileRpcAt.size() > RECONCILE_RPC_MAP_MAX) {
+            long cutoff = now - Math.max(properties.getReconcileRpcIntervalMs() * 4, 600_000L);
+            reconcileRpcAt.entrySet().removeIf(e -> e.getValue() < cutoff);
+        }
+        reconcileRpcAt.put(key, now);
+        return true;
     }
 
     /** 催付：超阈值未付推送一次；授权乘客宽限期到自动扣款，失败转催付并按间隔重试。 */
     private void remindOrAutoPay(OrderDO order, long now) {
         long elapsed = now - order.getCompletedAt();
+        Long remindedAt = order.getRemindedAt();
+        boolean autoPayWindow = elapsed >= properties.getAutoPayDelayMs()
+                && (remindedAt == null || now - remindedAt >= properties.getAutoPayRetryMs());
+        boolean remindWindow = remindedAt == null && elapsed >= properties.getRemindAfterMs();
+        if (!autoPayWindow && !remindWindow) {
+            return;
+        }
         boolean autoPay = false;
         try {
             PassengerDTO passenger = passengerFacade.get(order.getPassengerId()).orThrow();
@@ -821,9 +990,7 @@ public class OrderService {
         } catch (Exception e) {
             log.warn("免密授权查询失败 passengerId={}: {}", order.getPassengerId(), e.getMessage());
         }
-        Long remindedAt = order.getRemindedAt();
-        if (autoPay && elapsed >= properties.getAutoPayDelayMs()
-                && (remindedAt == null || now - remindedAt >= properties.getAutoPayRetryMs())) {
+        if (autoPay && autoPayWindow) {
             try {
                 pay(order.getId());
                 log.info("免密自动扣款成功 orderId={}", order.getId());
@@ -834,7 +1001,7 @@ public class OrderService {
                 return;
             }
         }
-        if (remindedAt == null && elapsed >= properties.getRemindAfterMs()) {
+        if (remindWindow) {
             pushReminder(order, now);
         }
     }
@@ -856,9 +1023,19 @@ public class OrderService {
         long now = System.currentTimeMillis();
         List<DriverDTO> drivers;
         try {
-            drivers = driverFacade.list().orThrow();
+            drivers = driverFacade.listByStatus("BUSY").orThrow();
         } catch (Exception e) {
             log.warn("BUSY 司机回收：司机域不可达: {}", e.getMessage());
+            return;
+        }
+        if (drivers.isEmpty()) {
+            return;
+        }
+        Set<String> activeDriverIds;
+        try {
+            activeDriverIds = new java.util.HashSet<>(orderMapper.selectActiveDriverIds());
+        } catch (Exception e) {
+            log.warn("BUSY 司机回收：活跃单查询失败: {}", e.getMessage());
             return;
         }
         for (DriverDTO driver : drivers) {
@@ -868,7 +1045,7 @@ public class OrderService {
             if (driver.getUpdatedAt() != null && now - driver.getUpdatedAt() < properties.getDriverReclaimGraceMs()) {
                 continue;
             }
-            if (!orderMapper.selectActiveByDriver(driver.getId()).isEmpty()) {
+            if (activeDriverIds.contains(driver.getId())) {
                 continue;
             }
             log.warn("回收无活跃单的 BUSY 司机 driverId={}", driver.getId());
@@ -1008,6 +1185,28 @@ public class OrderService {
         }
     }
 
+    /** 并行任务取结果：保留原业务异常语义（BizException 原样抛出，不包成系统错误）。 */
+    private static <T> T joinFuture(java.util.concurrent.CompletableFuture<T> future) {
+        try {
+            return future.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new BizException(ResultCode.SYSTEM_ERROR, "订单编排被中断");
+        } catch (java.util.concurrent.ExecutionException e) {
+            Throwable cause = e.getCause();
+            while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            if (cause instanceof BizException biz) {
+                throw biz;
+            }
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RuntimeException(cause);
+        }
+    }
+
     private String payKey(String orderId) {
         return "PAY-" + orderId;
     }
@@ -1048,17 +1247,9 @@ public class OrderService {
         return toDTO(fresh);
     }
 
-    /** 司机口碑聚合：近期已完成订单的乘客评价（最多 50 条）。 */
+    /** 司机口碑聚合：近期已完成订单的乘客评价（最多 50 条，单 SQL）。 */
     public List<RatingDTO> driverRatings(String driverId) {
-        List<RatingDTO> out = new java.util.ArrayList<>();
-        for (OrderDO o : orderMapper.selectByDriver(driverId)) {
-            if (o.getActualFee() == null) continue;
-            for (RatingDO r : ratingMapper.selectByOrder(o.getId())) {
-                if ("passenger".equals(r.getRole())) out.add(toRatingDTO(r));
-            }
-            if (out.size() >= 50) break;
-        }
-        return out;
+        return ratingMapper.selectPassengerRatingsByDriver(driverId, 50).stream().map(this::toRatingDTO).toList();
     }
 
     private RatingDTO toRatingDTO(RatingDO rating) {
@@ -1071,6 +1262,32 @@ public class OrderService {
         dto.setAnonymous(Boolean.TRUE.equals(rating.getAnonymous()));
         dto.setCreatedAt(rating.getCreatedAt());
         return dto;
+    }
+
+    /** 计价快照 JSON 解析结果小容量 LRU 缓存：同一订单反复 toDTO（列表/对账/查询）避免重复反序列化。 */
+    private final Map<String, FareDTO> fareCache = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<String, FareDTO>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, FareDTO> eldest) {
+                    return size() > 2048;
+                }
+            });
+
+    private FareDTO parseFare(String json, String orderId, String label) {
+        FareDTO cached = fareCache.get(json);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            FareDTO parsed = JsonUtil.fromJson(json, FareDTO.class);
+            if (parsed != null) {
+                fareCache.put(json, parsed);
+            }
+            return parsed;
+        } catch (Exception e) {
+            log.warn("{}解析失败 orderId={}", label, orderId);
+            return null;
+        }
     }
 
     private OrderDTO toDTO(OrderDO order) {
@@ -1098,18 +1315,10 @@ public class OrderService {
         dto.setTipFee(order.getTipFee() == null ? 0L : order.getTipFee());
         dto.setPayChannel(order.getPayChannel());
         if (order.getFareJson() != null) {
-            try {
-                dto.setFare(JsonUtil.fromJson(order.getFareJson(), FareDTO.class));
-            } catch (Exception e) {
-                log.warn("计价快照解析失败 orderId={}", order.getId());
-            }
+            dto.setFare(parseFare(order.getFareJson(), order.getId(), "计价快照"));
         }
         if (order.getActualFareJson() != null) {
-            try {
-                dto.setActualFare(JsonUtil.fromJson(order.getActualFareJson(), FareDTO.class));
-            } catch (Exception e) {
-                log.warn("实际计价明细解析失败 orderId={}", order.getId());
-            }
+            dto.setActualFare(parseFare(order.getActualFareJson(), order.getId(), "实际计价明细"));
         }
         dto.setRefundedAmount(order.getRefundedAmount() == null ? 0L : order.getRefundedAmount());
         dto.setRefundCount(order.getRefundCount() == null ? 0 : order.getRefundCount());

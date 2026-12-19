@@ -59,6 +59,80 @@ v1.1.0 变更：修复推送断连无补偿缺陷（connectWS 自动重连 + CON
 
 ---
 
+## 性能优化历程（时间线）
+
+> 按时间倒序记录版本演进与性能优化历程（条目对应 git 提交记录 + 当前工作区专项）；所有优化保持资金语义、幂等、CAS 与账实守恒不变量不变，新增阈值/缓存/并发度均可配置、可关闭。
+
+### 2026-12-19 · 全栈性能优化专项（R-01 ~ R-18 全部落地，工作区未提交）
+
+- **诊断与方案**：梳理计价/下单/派单/位置上报/支付镜像/对账/调度/健康检查热点，形成《三系统性能优化方案》R-01 ~ R-18 清单并按「快赢 → 并发批量 → 结构性」分批推进。
+- **第一批（快赢）**
+  - **R-01 对账/补单窗口化**：COMPLETED/PAID 对账由每 5s 全表扫描改为 `completed_at/paid_at` 宽限期窗口 + `(时间, id)` 游标分页（默认单轮 200 条、窗口 7 天可配），并对单笔 RPC 做时间限流。
+  - **R-02 配置缓存**：support/order/pricing 运营配置进程内短 TTL 缓存（默认 5s，`order.config-cache-ms` 等可配，0 关闭），单次计价/下单重复配置 RPC 归零。
+  - **R-04 位置索引**：`driver_location(lat, lng)` 复合索引（H2/MySQL 双份），附近司机包围盒查询由全表扫描变索引范围扫描。
+  - **R-07 调度隔离**：各服务 `spring.task.scheduling.pool.size=4`；`PaymentMonitor` 去掉循环内 `sleep` 改为分轮/时间窗，监控不再阻塞 outbox 等任务。
+  - **R-08 统计缓存/并行**：订单统计 5s 缓存（`order.stats-cache-ms`）；管理端 overview 多组 Dubbo 查询改有界线程池并行汇总。
+  - **R-15 健康检查**：9 路 Dubbo ping 并行 + 1s 结果缓存（`gateway.health-cache-ms`），启动就绪判定不再串行累加 1.5s×9。
+- **第二批（并发/批量）**
+  - **R-03 司机批量查询**：司乘域新增按 ID/状态批量查询（`DriverMapper.selectByIds/selectByStatus`），派单与附近司机不再全量拉司机表 + 逐单查。
+  - **R-05 邀约并行推送**：抢单邀约推送改有界线程池并行（4/16 线程、256 队列、CallerRuns 兜底），派单 RT 不再线性叠加多次串行推送。
+  - **R-06 支付镜像长尾收敛**：payment-pro OpenAPI 调用超时收紧为默认 2s（`payment.pro.http-timeout-ms` 可配）+ ThreadLocal 复用 HMAC `Mac`，长尾交既有 outbox/对账兜底。
+  - **R-10 评价批量化**：司机评价/乘客评价改有限分页批量读取，消除逐单 N+1。
+  - **R-11 轨迹写优化**：轨迹 `seq` 进程内原子分配（首点回源 DB、冲突重试、容量上限 5000）+ 推送改有界异步池（DiscardOldest 兜底），降低每点 `MAX(seq)` 热点与上报 RT。
+  - **R-12 资源池显式化**：Hikari 连接池 `DB_POOL_SIZE` 默认 16、Dubbo 业务线程 `DUBBO_THREADS` 默认 200，local/docker 双 profile 一致。
+- **第三批（按需/结构性）**
+  - **R-09 复合索引**：补 `ride_order(status, created_at)`、`ledger_entry(user_id, created_at)`（H2/MySQL 双 schema），消除 filesort/回表。
+  - **R-13 计价快照 LRU**：`fare_json/actual_fare_json` 解析结果加小容量 LRU 缓存（`fareCache`），列表/对账/查询反复 `toDTO` 不重复反序列化；幂等记录结构保持兼容。
+  - **R-14 推送/限流无锁化**：`PushAudit` 去掉 `synchronized` 改并发结构；限流过滤过期窗口清理改为按秒周期执行。
+  - **R-16 列表分页上限**：订单/管理端列表统一 `LIMIT` 上限（全量/乘客/司机/评价）。
+  - **R-17 客服转发保护**：`CsTicketClient` 超时收紧为默认 2s（`support.cs-timeout-ms` 可配）+ 配置 5s 缓存 + 连续失败 3 次熔断 30s（离线受理降级）。
+  - **R-18 日志降噪**：计价高频 info 日志降级为 debug/可采样。
+- **验证**：离线编译通过；`ride-order` 单测 13/13 通过（`./mvnw -o -pl ride-order test`）。
+
+### 2026-11-23 · 双账本口径对齐
+
+- `bd6cc92` **司机分成迁移 payment-pro `trade.share`（D5）**：司机分成分账由通用 `transfer` 迁至 pp 分账开放面 `trade.share`（归属守卫/scope/版本协商/HMAC），退款追回保留 `transfer`，同步终态守卫保一致。
+- `de42cc2` **服务费/通道费口径对齐 pp**：平台承担通道费、司机到手不变，与 payment-pro 账务口径一致。
+
+### 2026-11-20 · v1.9.0–v1.9.2 体验升级与收银台开放对接
+
+- `44a5aed` **v1.9.0 司乘端 DiDi 级体验升级**：支撑域补齐 + 乘客/司机/管理三端重写 + 六批功能补齐；接入高德免费底图与点选逆地理，保持零外部依赖部署结构。
+- `2913e2a` **v1.9.1 接单后行驶轨迹全程可见**：司机接单后自动驶向目标点（接驾/行程自动画线与自动取景），轨迹上报与计价口径不变。
+- `154e7ae` **交付态三件套文档**：补齐 REQUIREMENTS / ARCHITECTURE / 详细设计三份独立文档（v1.9.2 基线），设计/实现/验证三方对齐。
+- `b71c5bb` **v1.9.2 收银台开放对接 + 双账本一致性修复**：
+  - 新增 9 个 `cashier.*` 商户方法（复用既有 OpenAPI HMAC/HTTPS/超时语义），乘客端 6 视图（方式选择/付款码/扫一扫/四型验证/设置口令/结果页轮询），内置纯 JS QR 生成内联 SVG（零 CDN）。
+  - 资金语义不变：受理走 `PaymentService.pay()`（冻结 + PENDING → 同步回执 CONFIRMED 动账 → outbox），幂等键 `PAY-{orderId}` 防重扣，`cashier_request/cashier_code` 仅 additive 留痕。
+  - 验证：单测 **41/41**；`verify-cashier-ride.py` **56/56**；二维码独立解码自检 **11/11**；`verify-integration.py` **24/24** 无回归；并修复双账本在途误确认/监控基线等缺陷。
+
+### 2026-11-18 · v1.8.0 Docker 双模式与协作沉淀
+
+- `cd4c9bb` 新增 COLLABORATION.md：用户指导 AI 开发要点复盘，沉淀后续会话协作约束。
+- `a542a9b` **v1.8.0 Docker 双模式**：`./run.sh --docker` 切换 claim-shared 共享中间件（MySQL 8 `ride_*` 5 库 + ZooKeeper 3.9）；默认零依赖内嵌 ZK + H2 文件库完全保留。H2/MySQL 双 SQL 方言兼容、H2→MySQL 只读迁移与序列校准、Hikari 池 5/域；密钥移仓库外 `~/.config/ride-pro/docker.env`。
+  - 验证：单测 **41/41**；chaos **60/60**（docker）；`verify-integration.py` **24/24**（ride×pp 双 docker）；浏览器三端迁移数据实测；内嵌模式回归全过。
+
+### 2026-11-17 · v1.5.0–v1.7.0 双账本集成 / 同步回执 / 资金单
+
+- `1e3d951` **端口迁移**：ride-pro 迁至 8090/2182/8093/2090x/9101，与 payment-pro 完全隔离可并行运行。
+- `b8c1b37` **v1.5.0 payment-pro 双账本集成**：本地资金操作同事务写 `mirror_outbox`，单线程顺序镜像到 pp HTTPS OpenAPI（8443 自签证书 + HMAC）；本地账本权威不变，pp 宕机不影响本地资金流、恢复自动追平；退款按借贷腿镜像（司机追回 + 平台兜底）、PAY 多步断点续传、确定性 `bizNo` 幂等、DEAD 重放/关闭端点；开户基线快照 + 已镜像净额增量对账（平台扣 pp 手续费）；未配置时完全 standalone；`integrate-payment.sh` 一键入驻。
+  - 验证：`verify-integration.py` **15/15**（含宕机混沌）、单测 **34**、pp 侧 smoke 79/79 + verify-pro 22/22。
+- `4f5e0fb` **v1.6.0 同步回执 + v1.7.0 资金单镜像**：改为「先落 PENDING 流水 → 同步调用 pp → 凭回执确认动账」，消除本地已动账/pp 未到账窗口；充值/提现镜像由账务分录切换为 `fund.topup/fund.withdraw` 资金单（pp 侧完整 TCC 交易单 + 支付单，回执以 pp 支付单 id 落 `ledger.pp_receipt`）。
+  - 验证：`verify-integration.py` **22/22**（含宕机 PENDING→恢复 CONFIRMED 混沌）；单测 **19/19**（一致性 12 + 同步回执 7）。
+- `9446846` / `25862c1` README 同步 v1.4.0 设计文档并补写全量验证记录（34 单测 + 60 混沌 + 三端实测）。
+
+### 2026-11-17 · v1.4.0 完整实现（资金安全 + 体验闭环）
+
+- `1943d03` **打车系统完整实现 v1.4.0**：12 模块分布式架构（gateway/order/dispatch/location/pricing/payment/push/driver/passenger/support/registry 等）+ 资金安全 + 体验闭环。
+  - **资金一致性**：确定性幂等键 `PAY-{orderId}` + CAS 行数检查 + outbox 异步投递 + 对账调度兜底；部分退款累计守卫、提现状态机（冻结→受理→成功/失败）、单笔/日累计/频次风控限额、幂等键必填拒绝；高并发下无重复扣款。
+  - **派单/计价/轨迹**：抢单/指派双模（评分 + 邀约 TTL + 拒单顺延 + 超轮次 EXPIRED）、分车型/高峰/夜间/远途/最低消费计价与规则版本快照、轨迹上报与按实际里程计价、附近司机包围盒预筛。
+  - **三端与可观测**：乘客/司机/管理端页面与订单记录/分页抽屉、全链路 traceId 日志、推送审计环、账面守恒核对、HMAC 行程分享页。
+  - 验证：v1.4.0 全量验证记录 34 单测 + 60 混沌 + 三端实测。
+
+### 2026-11-16 · 项目初始化
+
+- `e0fabb8` Initial commit；`0232692` Update README.md（初始骨架与设计说明）。
+
+---
+
 ## 1. 概述
 
 ### 1.1 目标

@@ -13,6 +13,12 @@ public interface DriverFacade {
 
     Result<List<DriverDTO>> list();
 
+    /** 按司机 ID 批量查询（附近司机/派单候选过滤，避免全量拉司机表）。 */
+    Result<List<DriverDTO>> listByIds(List<String> driverIds);
+
+    /** 按服务状态查询（BUSY 司机回收，避免全量拉取后过滤）。 */
+    Result<List<DriverDTO>> listByStatus(String status);
+
     /** 上线/下线（ONLINE / OFFLINE）。 */
     Result<DriverDTO> setOnline(String driverId, boolean online);
 

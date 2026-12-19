@@ -31,20 +31,48 @@ public class PricingService {
     @org.apache.dubbo.config.annotation.DubboReference(check = false)
     private com.qoder.ride.facade.support.SupportFacade supportFacade;
 
-    /** 运营配置覆盖（ride-support）；不可达/未配置时回落本地费率，保证计价不中断。 */
-    private String cfg(String key) {
-        try {
-            if (supportFacade == null) return null;
-            String v = supportFacade.allConfig().orThrow().get(key);
-            return v == null || v.isBlank() ? null : v.trim();
-        } catch (Exception e) {
-            return null;
+    /** 运营配置进程内短 TTL 缓存：一次计价只拉一次 support，变更 5s 内生效（可配 0 关闭）。 */
+    @org.springframework.beans.factory.annotation.Value("${ride.pricing.config-cache-ms:5000}")
+    private long configCacheTtlMs = 5000;
+    private volatile Map<String, String> cfgCache = Map.of();
+    private volatile long cfgCacheAt;
+
+    private Map<String, String> config() {
+        if (supportFacade == null) {
+            return Map.of();
+        }
+        long now = System.currentTimeMillis();
+        Map<String, String> cached = cfgCache;
+        if (configCacheTtlMs > 0 && cfgCacheAt > 0 && now - cfgCacheAt < configCacheTtlMs) {
+            return cached;
+        }
+        synchronized (this) {
+            now = System.currentTimeMillis();
+            if (configCacheTtlMs > 0 && cfgCacheAt > 0 && now - cfgCacheAt < configCacheTtlMs) {
+                return cfgCache;
+            }
+            try {
+                Map<String, String> fresh = supportFacade.allConfig().orThrow();
+                cfgCache = fresh == null ? Map.of() : fresh;
+                cfgCacheAt = now;
+            } catch (Exception e) {
+                // 拉取失败沿用旧缓存（若有），不刷新时间戳以便下轮重试
+                return cfgCache;
+            }
+            return cfgCache;
         }
     }
 
-    private PricingProperties.ServiceRate overrideRate(String serviceType, PricingProperties.ServiceRate base) {
+    private static String cfg(Map<String, String> cfg, String key) {
+        String v = cfg.get(key);
+        return v == null || v.isBlank() ? null : v.trim();
+    }
+
+    private PricingProperties.ServiceRate overrideRate(String serviceType, PricingProperties.ServiceRate base,
+                                                       Map<String, String> cfg) {
         String p = "pricing." + serviceType + ".";
-        String baseFee = cfg(p + "baseFee"), baseKm = cfg(p + "baseKm"), perKm = cfg(p + "perKmFee"), perMin = cfg(p + "perMinFee"), minFare = cfg(p + "minFare");
+        String baseFee = cfg(cfg, p + "baseFee"), baseKm = cfg(cfg, p + "baseKm"), perKm = cfg(cfg, p + "perKmFee"),
+                perMin = cfg(cfg, p + "perMinFee"), minFare = cfg(cfg, p + "minFare");
         if (baseFee == null && baseKm == null && perKm == null && perMin == null && minFare == null) return base;
         PricingProperties.ServiceRate r = new PricingProperties.ServiceRate();
         r.setLabel(base.getLabel());
@@ -56,14 +84,15 @@ public class PricingService {
         return r;
     }
 
-    private boolean surgeEnabled() {
-        String v = cfg("pricing.surgeEnabled");
+    private static boolean surgeEnabled(Map<String, String> cfg) {
+        String v = cfg(cfg, "pricing.surgeEnabled");
         return v == null || "true".equalsIgnoreCase(v);
     }
 
     public FareDTO quote(FareRequest request) {
         String serviceType = normalizeService(request.getServiceType());
-        PricingProperties.ServiceRate rate = overrideRate(serviceType, properties.getServices().get(serviceType));
+        Map<String, String> cfg = config();
+        PricingProperties.ServiceRate rate = overrideRate(serviceType, properties.getServices().get(serviceType), cfg);
 
         double distanceKm;
         long durationMin;
@@ -79,7 +108,7 @@ public class PricingService {
             durationMin = GeoUtil.estimateMinutes(distanceKm);
         }
 
-        double peakRate = surgeEnabled() ? currentPeakRate() : 1.0;
+        double peakRate = surgeEnabled(cfg) ? currentPeakRate() : 1.0;
         double billableKm = Math.max(0, distanceKm - rate.getBaseKm());
         long distanceFee = Math.round(billableKm * rate.getPerKmFee() * peakRate);
         long timeFee = Math.round(durationMin * rate.getPerMinFee() * peakRate);
@@ -98,7 +127,7 @@ public class PricingService {
         fare.setVersion(version());
         fare.setServiceType(serviceType);
         fare.setTotalFee(totalFee);
-        log.info("计价 service={} distanceKm={} durationMin={} peakRate={} totalFee={}",
+        log.debug("计价 service={} distanceKm={} durationMin={} peakRate={} totalFee={}",
                 serviceType, fare.getDistanceKm(), durationMin, peakRate, totalFee);
         return fare;
     }

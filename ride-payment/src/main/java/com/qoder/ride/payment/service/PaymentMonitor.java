@@ -42,10 +42,65 @@ public class PaymentMonitor {
     private final MirrorOutboxMapper mirrorMapper;
     private final LedgerMapper ledgerMapper;
 
-    /** 通道费进程内缓存（支付单终态后 fee 不变）。pp 热点限流 50 QPS/appId，故每轮限 20 条且间隔 60ms。 */
+    /** 通道费进程内缓存（支付单终态后 fee 不变）。后台单线程预取（每轮≤20 条、间隔 60ms），监控主线程只读缓存不再 sleep/远程调用。 */
     private final Map<String, Long> feeCache = new java.util.concurrent.ConcurrentHashMap<>();
     private static final int FEE_FETCH_PER_CYCLE = 20;
     private static final long FEE_FETCH_GAP_MS = 60L;
+
+    private final java.util.concurrent.ScheduledExecutorService feePrefetcher =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "ride-payment-fee-prefetch");
+                t.setDaemon(true);
+                return t;
+            });
+
+    @jakarta.annotation.PostConstruct
+    public void startFeePrefetch() {
+        feePrefetcher.scheduleWithFixedDelay(this::prefetchFees, 3000L, 1000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    @jakarta.annotation.PreDestroy
+    public void shutdownFeePrefetcher() {
+        feePrefetcher.shutdownNow();
+    }
+
+    /** 后台节流补取缺失通道费：不阻塞资金核对调度线程，限流/不可达时下轮续补。 */
+    private void prefetchFees() {
+        if (!integration.isEnabled()) {
+            return;
+        }
+        try {
+            int fetched = 0;
+            for (MirrorOutboxDO mirror : mirrorMapper.selectSent()) {
+                if (fetched >= FEE_FETCH_PER_CYCLE) {
+                    return;
+                }
+                if (!"PAY".equals(mirror.getBizType()) || mirror.getPpOrderId() == null) {
+                    continue;
+                }
+                if (feeCache.containsKey(mirror.getBizNo())) {
+                    continue;
+                }
+                try {
+                    if (fetched > 0) {
+                        Thread.sleep(FEE_FETCH_GAP_MS);
+                    }
+                    JsonNode payment = client.tradeQuery(mirror.getPpOrderId()).get("payment");
+                    long fee = payment != null && payment.hasNonNull("fee") ? payment.get("fee").asLong() : 0L;
+                    feeCache.putIfAbsent(mirror.getBizNo(), fee);
+                    fetched++;
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                } catch (RuntimeException e) {
+                    log.warn("通道费补取中断（下轮续补）bizNo={}: {}", mirror.getBizNo(), e.getMessage());
+                    return;
+                }
+            }
+        } catch (Exception e) {
+            log.warn("通道费预取异常: {}", e.getMessage());
+        }
+    }
 
     @Scheduled(fixedDelayString = "${payment.audit-interval-ms:30000}")
     public void auditAndAlert() {
@@ -108,35 +163,14 @@ public class PaymentMonitor {
         }
         long ppFees = 0;
         boolean complete = true;
-        int fetched = 0;
         for (MirrorOutboxDO mirror : mirrorMapper.selectSent()) {
             if (!"PAY".equals(mirror.getBizType()) || mirror.getPpOrderId() == null) {
                 continue;
             }
             Long fee = feeCache.get(mirror.getBizNo());
             if (fee == null) {
-                if (fetched >= FEE_FETCH_PER_CYCLE) {
-                    complete = false;
-                    continue;
-                }
-                try {
-                    if (fetched > 0) {
-                        Thread.sleep(FEE_FETCH_GAP_MS);
-                    }
-                    JsonNode payment = client.tradeQuery(mirror.getPpOrderId()).get("payment");
-                    fee = payment != null && payment.hasNonNull("fee") ? payment.get("fee").asLong() : 0L;
-                    feeCache.put(mirror.getBizNo(), fee);
-                    fetched++;
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    complete = false;
-                    break;
-                } catch (RuntimeException e) {
-                    // 限流/不可达：本轮放弃补取，下轮继续，绝不用部分手续费冒充全量
-                    log.warn("通道费补取中断（下轮续补）bizNo={}: {}", mirror.getBizNo(), e.getMessage());
-                    complete = false;
-                    break;
-                }
+                complete = false;
+                continue;
             }
             ppFees += fee;
         }

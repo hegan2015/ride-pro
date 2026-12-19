@@ -62,16 +62,56 @@ public class AdminController {
     @DubboReference
     private LocationFacade locationFacade;
 
+    /** 管理端聚合并行池：overview 的 5 个 RPC 并行执行，不再串行叠加。 */
+    private final java.util.concurrent.ExecutorService overviewPool = java.util.concurrent.Executors.newFixedThreadPool(6, r -> {
+        Thread t = new Thread(r, "ride-gateway-overview");
+        t.setDaemon(true);
+        return t;
+    });
+
+    @jakarta.annotation.PreDestroy
+    public void shutdownOverviewPool() {
+        overviewPool.shutdownNow();
+    }
+
     @GetMapping("/overview")
     public ResponseEntity<Object> overview() {
+        java.util.concurrent.CompletableFuture<com.qoder.ride.facade.order.OrderStatsDTO> ordersF =
+                java.util.concurrent.CompletableFuture.supplyAsync(() -> orderFacade.stats().orThrow(), overviewPool);
+        java.util.concurrent.CompletableFuture<List<com.qoder.ride.facade.payment.PaymentStatsDTO>> paymentF =
+                java.util.concurrent.CompletableFuture.supplyAsync(() -> paymentFacade.stats().orThrow(), overviewPool);
+        java.util.concurrent.CompletableFuture<com.qoder.ride.facade.payment.OutboxStatsDTO> outboxF =
+                java.util.concurrent.CompletableFuture.supplyAsync(() -> paymentFacade.outboxStats().orThrow(), overviewPool);
+        java.util.concurrent.CompletableFuture<Integer> onlineF =
+                java.util.concurrent.CompletableFuture.supplyAsync(() -> pushFacade.onlineCount().orThrow(), overviewPool);
+        java.util.concurrent.CompletableFuture<List<com.qoder.ride.facade.payment.WalletAuditDTO>> auditF =
+                java.util.concurrent.CompletableFuture.supplyAsync(() -> paymentFacade.audit().orThrow(), overviewPool);
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("orders", orderFacade.stats().orThrow());
-        data.put("payment", paymentFacade.stats().orThrow());
-        data.put("outbox", paymentFacade.outboxStats().orThrow());
-        data.put("onlineConnections", pushFacade.onlineCount().orThrow());
-        List<com.qoder.ride.facade.payment.WalletAuditDTO> audit = paymentFacade.audit().orThrow();
+        data.put("orders", joinFuture(ordersF));
+        data.put("payment", joinFuture(paymentF));
+        data.put("outbox", joinFuture(outboxF));
+        data.put("onlineConnections", joinFuture(onlineF));
+        List<com.qoder.ride.facade.payment.WalletAuditDTO> audit = joinFuture(auditF);
         data.put("auditOk", audit.stream().allMatch(a -> Boolean.TRUE.equals(a.getOk())));
         return ResponseEntity.ok(data);
+    }
+
+    private static <T> T joinFuture(java.util.concurrent.CompletableFuture<T> future) {
+        try {
+            return future.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("管理端聚合被中断");
+        } catch (java.util.concurrent.ExecutionException e) {
+            Throwable cause = e.getCause();
+            while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RuntimeException(cause);
+        }
     }
 
     @GetMapping("/ledger")

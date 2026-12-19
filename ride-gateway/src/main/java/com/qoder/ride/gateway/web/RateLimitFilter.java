@@ -20,6 +20,8 @@ public class RateLimitFilter extends OncePerRequestFilter {
     private int limitPerSecond;
 
     private final Map<String, long[]> windows = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong lastCleanupSecond =
+            new java.util.concurrent.atomic.AtomicLong();
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
@@ -38,8 +40,12 @@ public class RateLimitFilter extends OncePerRequestFilter {
             v[1]++;
             return v;
         });
+        // 过期窗口清理按秒节流：每轮最多一次，避免高峰期每个请求都全量扫描
         if (windows.size() > 10000) {
-            windows.entrySet().removeIf(e -> e.getValue()[0] < second - 1);
+            long last = lastCleanupSecond.get();
+            if (second > last && lastCleanupSecond.compareAndSet(last, second)) {
+                windows.entrySet().removeIf(e -> e.getValue()[0] < second - 1);
+            }
         }
         if (window[1] > limitPerSecond) {
             response.setStatus(429);

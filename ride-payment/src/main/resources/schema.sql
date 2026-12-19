@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS ledger_entry (
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_user ON ledger_entry (user_id);
 CREATE INDEX IF NOT EXISTS idx_ledger_order ON ledger_entry (order_id);
+-- 用户流水按时间倒序/区间（日累计风控、流水查询）走复合索引，免回表排序。
+CREATE INDEX IF NOT EXISTS idx_ledger_user_created ON ledger_entry (user_id, created_at);
 
 -- v1.6.0 同步回执流程：流水先落 PENDING，payment-pro 回执后转 CONFIRMED 才动账；拒绝置 FAILED。
 -- pp_receipt 记录支付系统回执号（支付单/划转 bizNo）。存量流水默认 CONFIRMED。

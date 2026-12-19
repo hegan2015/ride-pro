@@ -51,7 +51,7 @@ public interface SupportMapper {
     @Insert("INSERT INTO coupon_template(id,name,type,benefit,min_amount,valid_days,total,issued,status,created_at) VALUES(#{id},#{name},#{type},#{benefit},#{minAmount},#{validDays},#{total},#{issued},#{status},#{createdAt})")
     int insertTemplate(CouponTemplateDTO t);
 
-    @Select("SELECT * FROM coupon_template ORDER BY created_at DESC, id")
+    @Select("SELECT * FROM coupon_template ORDER BY created_at DESC, id LIMIT 1000")
     List<CouponTemplateDTO> selectTemplates();
 
     @Select("SELECT * FROM coupon_template WHERE id=#{id}")
@@ -63,10 +63,10 @@ public interface SupportMapper {
     @Insert("INSERT INTO coupon(id,template_id,user_id,code,status,order_id,expire_at,created_at) VALUES(#{id},#{templateId},#{userId},#{code},#{status},#{orderId},#{expireAt},#{createdAt})")
     int insertCoupon(CouponDTO c);
 
-    @Select("SELECT c.*, t.name, t.type, t.benefit, t.min_amount FROM coupon c JOIN coupon_template t ON c.template_id=t.id WHERE c.user_id=#{userId} ORDER BY c.created_at DESC, c.id")
+    @Select("SELECT c.*, t.name, t.type, t.benefit, t.min_amount FROM coupon c JOIN coupon_template t ON c.template_id=t.id WHERE c.user_id=#{userId} ORDER BY c.created_at DESC, c.id LIMIT 500")
     List<CouponDTO> selectCouponsByUser(String userId);
 
-    @Select("SELECT c.*, t.name, t.type, t.benefit, t.min_amount FROM coupon c JOIN coupon_template t ON c.template_id=t.id ORDER BY c.created_at DESC, c.id")
+    @Select("SELECT c.*, t.name, t.type, t.benefit, t.min_amount FROM coupon c JOIN coupon_template t ON c.template_id=t.id ORDER BY c.created_at DESC, c.id LIMIT 1000")
     List<CouponDTO> selectAllCoupons();
 
     @Select("SELECT c.*, t.name, t.type, t.benefit, t.min_amount FROM coupon c JOIN coupon_template t ON c.template_id=t.id WHERE c.id=#{id}")
@@ -91,7 +91,7 @@ public interface SupportMapper {
     @Select("SELECT * FROM safety_event WHERE order_id=#{orderId} ORDER BY created_at DESC, id")
     List<SafetyEventDTO> selectEventsByOrder(String orderId);
 
-    @Select("SELECT * FROM safety_event ORDER BY created_at DESC, id")
+    @Select("SELECT * FROM safety_event ORDER BY created_at DESC, id LIMIT 1000")
     List<SafetyEventDTO> selectAllEvents();
 
     @Select("SELECT * FROM safety_event WHERE id=#{id}")
@@ -153,7 +153,7 @@ public interface SupportMapper {
     @Insert("INSERT INTO notification(id,user_id,type,title,body,read_flag,created_at) VALUES(#{id},#{userId},#{type},#{title},#{body},#{readFlag},#{createdAt})")
     int insertNotification(NotificationDTO n);
 
-    @Select("SELECT * FROM notification WHERE user_id=#{userId} ORDER BY created_at DESC, id")
+    @Select("SELECT * FROM notification WHERE user_id=#{userId} ORDER BY created_at DESC, id LIMIT 500")
     List<NotificationDTO> selectNotificationsByUser(String userId);
 
     @Update("UPDATE notification SET read_flag=TRUE WHERE id=#{id}")
@@ -179,7 +179,7 @@ public interface SupportMapper {
     @Insert("INSERT INTO ticket_link(id,order_id,user_id,cs_ticket_id,category,status,created_at) VALUES(#{id},#{orderId},#{userId},#{csTicketId},#{category},#{status},#{createdAt})")
     int insertTicket(TicketLinkDTO t);
 
-    @Select("SELECT * FROM ticket_link ORDER BY created_at DESC, id")
+    @Select("SELECT * FROM ticket_link ORDER BY created_at DESC, id LIMIT 1000")
     List<TicketLinkDTO> selectTickets();
 
     @Select("SELECT * FROM ticket_link WHERE id=#{id}")
@@ -192,7 +192,7 @@ public interface SupportMapper {
     @Insert("INSERT INTO refund_request(id,order_id,amount,reason,status,requested_by,approved_by,created_at) VALUES(#{id},#{orderId},#{amount},#{reason},#{status},#{requestedBy},#{approvedBy},#{createdAt})")
     int insertRefund(com.qoder.ride.facade.support.RefundRequestDTO r);
 
-    @Select("SELECT * FROM refund_request ORDER BY created_at DESC, id")
+    @Select("SELECT * FROM refund_request ORDER BY created_at DESC, id LIMIT 1000")
     List<com.qoder.ride.facade.support.RefundRequestDTO> selectRefunds();
 
     @Select("SELECT * FROM refund_request WHERE id=#{id}")

@@ -64,6 +64,17 @@ public class DriverService {
         return driverMapper.selectAll().stream().map(this::toDTO).toList();
     }
 
+    public List<DriverDTO> listByIds(List<String> driverIds) {
+        if (driverIds == null || driverIds.isEmpty()) {
+            return List.of();
+        }
+        return driverMapper.selectByIds(driverIds).stream().map(this::toDTO).toList();
+    }
+
+    public List<DriverDTO> listByStatus(String status) {
+        return driverMapper.selectByStatus(status).stream().map(this::toDTO).toList();
+    }
+
     public DriverDTO setOnline(String driverId, boolean online) {
         DriverDO driver = require(driverId);
         if (online && Boolean.TRUE.equals(driver.getBlocked())) {

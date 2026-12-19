@@ -13,6 +13,9 @@ dubbo:
   protocol:
     name: dubbo
     port: ${PUSH_DUBBO_PORT:20908}
+    threadpool: fixed
+    threads: ${DUBBO_THREADS:200}
+    queues: 0
   provider:
     timeout: 5000
     retries: 0

@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS ride_order (
 CREATE INDEX IF NOT EXISTS idx_order_passenger ON ride_order (passenger_id);
 CREATE INDEX IF NOT EXISTS idx_order_driver ON ride_order (driver_id);
 CREATE INDEX IF NOT EXISTS idx_order_status ON ride_order (status);
+-- 状态 + 时间复合索引：按状态过滤并按时间窗/排序（对账、派单、列表）免 filesort。
+CREATE INDEX IF NOT EXISTS idx_order_status_created ON ride_order (status, created_at);
 
 -- 幂等记录：叫车/支付按 requestId 去重，结果回填供重复请求直接返回。
 CREATE TABLE IF NOT EXISTS idempotent_record (

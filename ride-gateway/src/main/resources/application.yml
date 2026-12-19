@@ -17,6 +17,9 @@ dubbo:
   protocol:
     name: dubbo
     port: ${GATEWAY_DUBBO_PORT:20900}
+    threadpool: fixed
+    threads: ${DUBBO_THREADS:200}
+    queues: 0
   consumer:
     check: false
     timeout: 8000

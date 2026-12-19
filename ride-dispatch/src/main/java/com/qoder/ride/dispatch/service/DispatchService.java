@@ -41,6 +41,20 @@ public class DispatchService {
     @Value("${dispatch.offer-limit:20}")
     private int offerLimit;
 
+    /** 邀约推送专用有界池：抢单广播最多 offer-limit 个司机并行推送，派单 RT 不再线性叠加单推 RT。 */
+    private final java.util.concurrent.ThreadPoolExecutor pushPool = new java.util.concurrent.ThreadPoolExecutor(
+            4, 16, 60L, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.ArrayBlockingQueue<>(256), r -> {
+                Thread t = new Thread(r, "ride-dispatch-push");
+                t.setDaemon(true);
+                return t;
+            }, new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy());
+
+    @jakarta.annotation.PreDestroy
+    public void shutdownPushPool() {
+        pushPool.shutdownNow();
+    }
+
     public DispatchResultDTO dispatch(DispatchRequest request) {
         NearbyRequest nearby = new NearbyRequest();
         nearby.setLat(request.getOriginLat());
@@ -49,8 +63,11 @@ public class DispatchService {
         nearby.setLimit(Math.max(offerLimit, 50));
         List<DriverLocationDTO> candidates = locationFacade.nearby(nearby).orThrow();
 
-        Map<String, DriverDTO> drivers = driverFacade.list().orThrow().stream()
-                .collect(Collectors.toMap(DriverDTO::getId, Function.identity()));
+        // 只取候选附近司机信息，不再全量拉取司机表
+        List<String> candidateIds = candidates.stream().map(DriverLocationDTO::getDriverId).distinct().toList();
+        Map<String, DriverDTO> drivers = candidateIds.isEmpty() ? new HashMap<>()
+                : driverFacade.listByIds(candidateIds).orThrow().stream()
+                        .collect(Collectors.toMap(DriverDTO::getId, Function.identity()));
         Set<String> excluded = splitIds(request.getExcludeDriverIds());
         String serviceType = request.getServiceType() == null ? "EXPRESS" : request.getServiceType();
         double radius = request.getRadiusKm() == null || request.getRadiusKm() <= 0 ? 5.0 : request.getRadiusKm();
@@ -71,7 +88,8 @@ public class DispatchService {
                 ? eligible.stream().limit(1).toList()
                 : eligible.stream().limit(offerLimit).toList();
 
-        List<String> offeredIds = new ArrayList<>();
+        List<DriverLocationDTO> sentTargets = new ArrayList<>();
+        List<java.util.concurrent.Future<Boolean>> futures = new ArrayList<>();
         for (DriverLocationDTO driver : targets) {
             DriverDTO info = drivers.get(driver.getDriverId());
             Map<String, Object> data = new HashMap<>();
@@ -90,11 +108,29 @@ public class DispatchService {
             data.put("mode", assign ? "assign" : "grab");
             data.put("serviceType", serviceType);
             data.put("serviceScore", info == null ? 5.0 : info.getServiceScore());
+            sentTargets.add(driver);
+            futures.add(pushPool.submit(() -> {
+                try {
+                    pushFacade.pushToDriver(driver.getDriverId(), "ORDER_OFFER", data);
+                    return true;
+                } catch (Exception e) {
+                    log.warn("邀约推送失败 driverId={}: {}", driver.getDriverId(), e.getMessage());
+                    return false;
+                }
+            }));
+        }
+        List<String> offeredIds = new ArrayList<>();
+        for (int i = 0; i < futures.size(); i++) {
             try {
-                pushFacade.pushToDriver(driver.getDriverId(), "ORDER_OFFER", data);
-                offeredIds.add(driver.getDriverId());
+                if (Boolean.TRUE.equals(futures.get(i).get())) {
+                    offeredIds.add(sentTargets.get(i).getDriverId());
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                futures.forEach(f -> f.cancel(true));
+                break;
             } catch (Exception e) {
-                log.warn("邀约推送失败 driverId={}: {}", driver.getDriverId(), e.getMessage());
+                log.warn("邀约推送等待失败 driverId={}: {}", sentTargets.get(i).getDriverId(), e.getMessage());
             }
         }
         log.info("派单 orderId={} mode={} radius={}km 候选={} 邀约={}",

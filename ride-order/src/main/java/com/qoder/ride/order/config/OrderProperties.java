@@ -15,6 +15,12 @@ public class OrderProperties {
     private long redispatchIntervalMs = 5000;
     private long reconcileIntervalMs = 5000;
     private long reconcileGraceMs = 10000;
+    /** 对账扫描时间窗：仅回看最近 N 毫秒内完单/支付的订单，更老的历史单不再每轮轮询。 */
+    private long reconcileWindowMs = 7L * 24 * 3600 * 1000;
+    /** 单轮对账每状态最多扫描订单数（游标轮转覆盖窗口内全量，避免单轮无界扫描）。 */
+    private int reconcileBatchSize = 200;
+    /** 同一订单对账 RPC（isPaid/退款汇总）最小间隔（毫秒）。 */
+    private long reconcileRpcIntervalMs = 30000;
     /** grab=广播抢单；assign=评分 Top1 逐个指派。 */
     private String dispatchMode = "grab";
     /** 邀约有效期（司机端倒计时，指派模式即本轮超时）。 */

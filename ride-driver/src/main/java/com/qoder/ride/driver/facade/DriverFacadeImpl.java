@@ -33,6 +33,16 @@ public class DriverFacadeImpl implements DriverFacade {
     }
 
     @Override
+    public Result<List<DriverDTO>> listByIds(List<String> driverIds) {
+        return FacadeSupport.execute(() -> driverService.listByIds(driverIds));
+    }
+
+    @Override
+    public Result<List<DriverDTO>> listByStatus(String status) {
+        return FacadeSupport.execute(() -> driverService.listByStatus(status));
+    }
+
+    @Override
     public Result<DriverDTO> setOnline(String driverId, boolean online) {
         return FacadeSupport.execute(() -> driverService.setOnline(driverId, online));
     }
